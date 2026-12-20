@@ -44,6 +44,12 @@ pub struct SheetLayout {
 }
 
 impl SheetLayout {
+    /// Physical length including the repeated titles and optional row/column heading.
+    pub(super) fn content_pt(&self, sh: &Sheet, parts: &[(u32, u32)], rows: bool) -> f32 {
+        let heading = if rows { self.heading_h } else { self.heading_w };
+        (heading + parts.iter().map(|s| seg_size(sh, *s, rows)).sum::<f32>()) * self.k()
+    }
+
     pub(super) fn k(&self) -> f32 {
         PX_TO_PT * self.scale
     }
@@ -75,6 +81,13 @@ pub struct PrintOptions {
     /// Areas of the active sheet to print instead of its print area, in order (Print Selection).
     pub ranges: Vec<RangeRef>,
     pub fit_to_page: Option<bool>,
+    pub fit_axis: Option<(u16, u16)>,
+    /// Temporary job margins in millimetres, in the same order as PrintSettings.
+    pub margins_mm: Option<[f32; 6]>,
+    pub center_h: Option<bool>,
+    pub center_v: Option<bool>,
+    /// Header and footer space reserved beyond their edge offsets. Zero keeps automatic margins.
+    pub hf_height_mm: [f32; 2],
 }
 
 impl PrintOptions {
@@ -90,7 +103,40 @@ impl PrintOptions {
                 ranges.push(RangeRef::parse(split_sheet(part.trim()).1.trim()).ok_or_else(|| bad(cmd, format!("not a range: `{r}`")))?);
             }
         }
-        Ok(PrintOptions { all_sheets, ranges, fit_to_page: bool_param(p, "fitToPage") })
+        let fit_axis = match str_param(p, "fitAxis") {
+            Some("columns") => Some((1, 0)),
+            Some("rows") => Some((0, 1)),
+            Some("sheet") => Some((1, 1)),
+            None => None,
+            Some(_) => return Err(bad(cmd, "fitAxis must be sheet, columns or rows")),
+        };
+        let margins_mm = if let Some(raw) = p.get("marginsMm") {
+            let values = raw.as_array().filter(|a| a.len() == 6).ok_or_else(|| bad(cmd, "Expected six margins in mm"))?;
+            let mut mm = [0.0; 6];
+            for (slot, value) in mm.iter_mut().zip(values) {
+                *slot = value.as_f64().filter(|v| (0.0..=508.0).contains(v)).ok_or_else(|| bad(cmd, "Invalid margin in mm"))? as f32;
+            }
+            Some(mm)
+        } else {
+            None
+        };
+        let mut hf_height_mm = [0.0; 2];
+        if let Some(raw) = p.get("hfHeightMm") {
+            let values = raw.as_array().filter(|a| a.len() == 2).ok_or_else(|| bad(cmd, "Expected header and footer heights in mm"))?;
+            for (slot, value) in hf_height_mm.iter_mut().zip(values) {
+                *slot = value.as_f64().filter(|v| (0.0..=508.0).contains(v)).ok_or_else(|| bad(cmd, "Invalid header/footer height"))? as f32;
+            }
+        }
+        Ok(PrintOptions {
+            all_sheets,
+            ranges,
+            fit_to_page: bool_param(p, "fitToPage"),
+            fit_axis,
+            margins_mm,
+            center_h: bool_param(p, "centerH"),
+            center_v: bool_param(p, "centerV"),
+            hf_height_mm,
+        })
     }
 }
 
@@ -256,13 +302,23 @@ fn title_span(t: Option<(u32, u32)>, max: u32) -> Option<(u32, u32)> {
 /// Paginates one sheet.
 pub fn layout_sheet(wb: &Workbook, si: usize, opts: &PrintOptions, range_override: Option<RangeRef>) -> Option<SheetLayout> {
     let sh = wb.sheet(si)?;
-    let st = sh.print.clone();
+    let mut st = sh.print.clone();
+    st.center_h = opts.center_h.unwrap_or(st.center_h);
+    st.center_v = opts.center_v.unwrap_or(st.center_v);
+    if let Some(mm) = opts.margins_mm {
+        st.margins = mm.map(|m| m / 25.4);
+    }
     let (mut pw, mut ph) = paper_size(&st.paper);
     if st.orientation == Orientation::Landscape {
         std::mem::swap(&mut pw, &mut ph);
     }
     let inch = |i: usize| st.margins.get(i).copied().filter(|v| v.is_finite()).unwrap_or(0.5).clamp(0.0, 20.0) * 72.0;
     let mut margins = [inch(0), inch(1), inch(2), inch(3), inch(4), inch(5)];
+    for (body, edge, mm) in [(2, 4, opts.hf_height_mm[0]), (3, 5, opts.hf_height_mm[1])] {
+        if mm.is_finite() && mm > 0.0 {
+            margins[body] = margins[body].max(margins[edge] + mm.min(508.0) / 25.4 * 72.0);
+        }
+    }
     // Keep at least an inch of printable space.
     for (a, b, total) in [(0usize, 1usize, pw), (2, 3, ph)] {
         let sum = margins[a] + margins[b];
@@ -271,6 +327,10 @@ pub fn layout_sheet(wb: &Workbook, si: usize, opts: &PrintOptions, range_overrid
             margins[a] *= f;
             margins[b] *= f;
         }
+    }
+    if opts.margins_mm.is_some() || opts.hf_height_mm != [0.0; 2] {
+        margins[4] = margins[4].min(margins[2]);
+        margins[5] = margins[5].min(margins[3]);
     }
     let area = match range_override {
         Some(r) => trim_full(sh, r),
@@ -286,11 +346,11 @@ pub fn layout_sheet(wb: &Workbook, si: usize, opts: &PrintOptions, range_overrid
     let title_cols = title_span(st.title_cols, MAX_COLS);
     let digits = format!("{}", area.end.row + 1).len() as f32;
     let (heading_w, heading_h) = if st.headings { (10.0 + 7.0 * digits, sh.default_row_height.clamp(10.0, 60.0)) } else { (0.0, 0.0) };
-    let fit = match opts.fit_to_page {
+    let fit = opts.fit_axis.or_else(|| match opts.fit_to_page {
         Some(true) => Some((1u16, 1u16)),
         Some(false) => None,
         None => st.fit_to.filter(|(w, h)| *w > 0 || *h > 0),
-    };
+    });
     let mut lay = SheetLayout {
         sheet: si,
         settings: st.clone(),

@@ -373,7 +373,10 @@ pub fn read_csv_with_report(bytes: &[u8], opts: &CsvOptions) -> Result<(Workbook
             let pos = CellRef::new(row, col as u32);
             let (r0, c0, c1) = used.map_or((row, col as u32, col as u32), |(r0, c0, _, c1)| (r0, c0.min(col as u32), c1.max(col as u32)));
             used = Some((r0, c0, row, c1));
-            let cell = if opts.parse_values {
+            // No-break padding belongs to the field, even when the interior looks numeric.
+            let trimmed = f.trim_ascii();
+            let padding = ['\u{a0}', '\u{202f}'];
+            let cell = if opts.parse_values && !trimmed.starts_with(padding) && !trimmed.ends_with(padding) {
                 let rule = date_columns.get(col).map_or(DateRule::NoDates, |(rule, _)| *rule);
                 let p = read_field(&f, opts.date_system, rule);
                 let style = match p.format {
@@ -481,10 +484,19 @@ fn write_delimited(
             let t = cell_text(CellRef::new(row, col));
             // The exact size of the field as written (the delimiter was pushed above), so a row
             // never grows past the cap unseen.
-            if out.len().saturating_add(craft_csv::field_len(&t, delim)) > limit {
+            let len = craft_csv::field_len(&t, delim);
+            // A literal U+FEFF at byte zero would be consumed as the file's UTF-8 BOM.
+            let protect_bom = out.is_empty() && t.starts_with('\u{feff}') && len == t.len();
+            if out.len().saturating_add(len).saturating_add(if protect_bom { 2 } else { 0 }) > limit {
                 return Err(too_large(format!("more than {} MiB (stopped at row {})", limit >> 20, row + 1)));
             }
-            craft_csv::push_field(&mut out, &t, delim);
+            if protect_bom {
+                out.push('"');
+                out.push_str(&t);
+                out.push('"');
+            } else {
+                craft_csv::push_field(&mut out, &t, delim);
+            }
         }
         out.push_str("\r\n");
         if out.len() > limit {

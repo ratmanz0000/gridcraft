@@ -100,7 +100,7 @@ impl Page {
 
 /// What a print preview was built for: document, revision, scope, the selection when it is
 /// the scope, and fit to page.
-type PreviewKey = (u64, u64, PrintScope, String, bool);
+type PreviewKey = (u64, u64, usize, Json);
 
 /// What File › Print › Settings prints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,10 +143,12 @@ pub struct Backstage {
     text_edit_focused: bool,
     /// Print: what to print (the Settings menu's first choice).
     pub print_scope: PrintScope,
-    /// Print: fit each sheet on one page.
-    pub fit_to_page: bool,
+    /// Print: temporary scaling override, independent of the preview zoom.
+    pub fit_axis: &'static str,
     /// Print: the previewed page (0-based).
     preview_page: usize,
+    print_options: print::Options,
+    preview_view: craft_ui::patterns::form_dialogs::PreviewView,
     /// Print: the preview for (document, revision, scope, the selection when it is the scope, fit to page).
     preview: Option<(PreviewKey, Json)>,
     /// Save As: the chosen file type (an extension from [`SAVE_TYPES`]).
@@ -173,8 +175,10 @@ impl Backstage {
             props: Default::default(),
             text_edit_focused: false,
             print_scope: PrintScope::ActiveSheets,
-            fit_to_page: false,
+            fit_axis: "",
             preview_page: 0,
+            print_options: print::Options::default(),
+            preview_view: craft_ui::patterns::form_dialogs::PreviewView::fitting().zoom_range(0.1..=5.0),
             preview: None,
             save_format: "xlsx",
             save_as_explicit: true,

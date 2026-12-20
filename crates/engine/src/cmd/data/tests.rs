@@ -1,6 +1,47 @@
 use super::*;
 
 #[test]
+fn filtering_recalculates_visibility_readers_and_dependents_only() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range":"A1", "values":[["Group","Amount"],["a",10],["b",20]]})).unwrap();
+    s.execute("data.filter", json!({"range":"A1:B3"})).unwrap();
+    let formulas = ["=SUBTOTAL(9,B2:B3)", "=AGGREGATE(9,5,B2:B3)", "=D1+E1", "=SUM(B2:B3)", "=G1*2", "=H1*2"];
+    s.execute("range.setValues", json!({"range":"D1", "values":[formulas]})).unwrap();
+    let value = |s: &Session, cell: &str| s.doc().unwrap().wb.active().unwrap().value(CellRef::parse(cell).unwrap());
+    assert_eq!(value(&s, "F1"), Value::Number(60.0));
+    s.execute("data.filterBy", json!({"column":"A","values":["a"]})).unwrap();
+    assert_eq!(value(&s, "D1"), Value::Number(10.0));
+    assert_eq!(value(&s, "E1"), Value::Number(10.0));
+    assert_eq!(value(&s, "F1"), Value::Number(20.0));
+    assert_eq!(value(&s, "I1"), Value::Number(120.0));
+    assert!(s.doc().unwrap().calc.last_recalc_cells < formulas.len());
+    s.execute("data.clearFilter", json!({})).unwrap();
+    assert_eq!(value(&s, "F1"), Value::Number(60.0));
+    s.execute("cell.set", json!({"cell":"D1","input":"=SUM(B2:B3)"})).unwrap();
+    s.execute("data.filterBy", json!({"column":"A","values":["b"]})).unwrap();
+    assert_eq!(value(&s, "F1"), Value::Number(50.0));
+    assert_eq!(s.doc().unwrap().calc.last_recalc_cells, 2);
+}
+
+#[test]
+fn a_named_subtotal_updates_spill_readers_when_the_filter_changes() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range":"A1", "values":[["Group","Amount"],["a",10],["b",20]]})).unwrap();
+    s.execute("formulas.defineName", json!({"name":"Visible_sum","refersTo":"=SUBTOTAL(9,Sheet1!$B$2:$B$3)"})).unwrap();
+    s.execute("cell.set", json!({"cell":"D1","input":"=SEQUENCE(2,1,Visible_sum)"})).unwrap();
+    s.execute("cell.set", json!({"cell":"F1","input":"=D2+1"})).unwrap();
+    let result = |s: &Session| s.doc().unwrap().wb.active().unwrap().value(CellRef::parse("F1").unwrap());
+    assert_eq!(result(&s), Value::Number(32.0));
+    s.execute("data.filter", json!({"range":"A1:B3"})).unwrap();
+    s.execute("data.filterBy", json!({"column":"A","values":["a"]})).unwrap();
+    assert_eq!(result(&s), Value::Number(12.0));
+    s.execute("data.filter", json!({})).unwrap();
+    assert_eq!(result(&s), Value::Number(32.0));
+}
+
+#[test]
 fn filter_blanks_include_empty_text_and_formula_results() {
     let mut s = Session::new();
     s.new_workbook();
@@ -595,6 +636,12 @@ fn t2c_fixed_widths_are_positions_in_any_order_without_duplicates() {
 
 #[test]
 fn split() {
+    let fixed = column_splitter(&json!({"fixedWidths":[2,5]}));
+    assert_eq!(fixed("АБ001Хвост"), ["АБ", "001", "Хвост"]);
+    let single = column_splitter(&json!({"delimiters":[","],"textQualifier":"'"}));
+    assert_eq!(single("'a,b',c"), ["a,b", "c"]);
+    let literal = column_splitter(&json!({"delimiters":[","],"textQualifier":""}));
+    assert_eq!(literal("'a,b',c"), ["'a", "b'", "c"]);
     assert_eq!(split_delimited("a,b,,c", &[','], false, '"'), ["a", "b", "", "c"]);
     assert_eq!(split_delimited("a,b,,c", &[','], true, '"'), ["a", "b", "c"]);
     assert_eq!(split_delimited("\"x,y\",z", &[','], false, '"'), ["x,y", "z"]);

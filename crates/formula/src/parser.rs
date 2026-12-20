@@ -287,16 +287,18 @@ fn word_is_cell(w: &str) -> Option<Anchor> {
 /// `_xlfn.XLOOKUP` → `XLOOKUP`. `_xludf.` is kept (`_xludf.SUM`): it marks a user-defined
 /// function, never the built-in of the same name, and files need it back.
 pub fn normalize_function_name(name: &str) -> String {
-    let u = name.to_ascii_uppercase();
-    for p in ["_XLFN._XLWS.", "_XLFN.", "_XLWS."] {
-        if let Some(r) = u.strip_prefix(p) {
-            return r.to_string();
-        }
+    let mut upper = name.to_ascii_uppercase();
+    let mut u = upper.as_str();
+    // Keep volatility and range resizing checks in sync with registry lookup (#4604).
+    while let Some(rest) = u.strip_prefix("_XLFN.").or_else(|| u.strip_prefix("_XLWS.")) {
+        u = rest;
     }
-    match u.strip_prefix("_XLUDF.") {
-        Some(r) => format!("_xludf.{r}"),
-        None => u,
+    let prefix_len = upper.len() - u.len();
+    upper.drain(..prefix_len);
+    if let Some(rest) = upper.strip_prefix("_XLUDF.") {
+        return format!("_xludf.{rest}");
     }
+    upper
 }
 
 impl Parser {

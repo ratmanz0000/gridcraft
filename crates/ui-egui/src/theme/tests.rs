@@ -304,7 +304,17 @@ fn with_installed_latin_font() -> std::io::Result<FontDefinitions> {
     std::fs::create_dir_all(&dir)?;
     let path = dir.join("Ubuntu-Light.ttf");
     std::fs::write(&path, epaint_default_fonts::UBUNTU_LIGHT)?;
-    let face = crate::fonts::Face { family: "Ubuntu".into(), names: vec!["Ubuntu".into()], path, index: 0, weight: 300.0, italic: false };
+    let face = crate::fonts::Face {
+        family: "Ubuntu".into(),
+        names: vec!["Ubuntu".into()],
+        style: "Light".into(),
+        path,
+        index: 0,
+        weight: 300.0,
+        italic: false,
+        width: crate::fonts::FontWidth::Unknown,
+        metadata: Default::default(),
+    };
     let fonts = font_definitions_impl(Language::En, vec![("Ubuntu".into(), vec![face])], true);
     std::fs::remove_dir_all(&dir)?;
     Ok(fonts)
@@ -621,6 +631,20 @@ fn indic_faces_reach_fedora_and_flatpak_layouts() {
             format!("/run/host/local-fonts/noto/NotoSans{noto}-Regular.ttf"),
         ] {
             assert!(paths.contains(&expected), "{script:?} doesn't probe {expected}");
+        }
+    }
+}
+
+#[test]
+fn cell_text_keeps_its_weight_in_the_dark_theme() {
+    // #1217: the dark theme must not swap in egui's dark-mode coverage curve, which thickens the
+    // dark-on-white cell text.
+    let ctx = egui::Context::default();
+    for dark in [false, true] {
+        apply(&ctx, dark);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let f = ctx.style_of(theme).visuals.text_options.color_transfer_function;
+            assert_eq!(f, egui::epaint::FontColorTransferFunction::LIGHT_MODE_DEFAULT, "{theme:?} (dark = {dark})");
         }
     }
 }

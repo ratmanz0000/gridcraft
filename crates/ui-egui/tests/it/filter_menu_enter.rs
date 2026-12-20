@@ -58,6 +58,22 @@ fn enter_in_the_search_box_applies_the_filter() {
 }
 
 #[test]
+fn add_single_search_result_to_existing_filter() {
+    let mut h = filter_menu_open();
+    h.input_mut().events.push(Event::Text("Apple".into()));
+    h.run_steps(2);
+    key(&mut h, Key::Enter, Modifiers::NONE);
+    assert_eq!(hidden(&h), [false, true, true]);
+    key(&mut h, Key::ArrowDown, Modifiers::ALT);
+    h.input_mut().events.push(Event::Text("Banana".into()));
+    h.run_steps(2);
+    h.get_by_label("Add current selection to filter").click();
+    h.run_steps(2);
+    key(&mut h, Key::Enter, Modifiers::NONE);
+    assert_eq!(hidden(&h), [false, false, true]);
+}
+
+#[test]
 fn enter_with_a_value_clicked_applies_the_filter() {
     let mut h = filter_menu_open();
     let apple = h.get_by_label("Apple").rect().center();

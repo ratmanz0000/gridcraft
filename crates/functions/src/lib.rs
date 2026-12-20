@@ -72,6 +72,7 @@ pub(crate) mod financial;
 pub(crate) mod info;
 pub(crate) mod lift;
 pub(crate) mod lookup;
+pub use lookup::LookupCache;
 pub(crate) mod math;
 pub mod params;
 pub(crate) mod special;
@@ -112,6 +113,10 @@ impl Arg {
 
 /// Services a function may need from the host.
 pub trait Ctx {
+    /// Optional scratch space shared by exact lookups during one calculation pass.
+    fn lookup_cache(&mut self) -> Option<&mut LookupCache> {
+        None
+    }
     /// Select the workbook calendar used to interpret and return date serials.
     fn date_system(&self) -> DateSystem;
     /// The regional format for date text consumed by DATEVALUE and TIMEVALUE. Other worksheet

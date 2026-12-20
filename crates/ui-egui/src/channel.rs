@@ -50,8 +50,16 @@ pub const fn id_for(channel: Channel) -> &'static str {
 }
 
 pub fn app_id() -> &'static str {
-    id_for(current())
+    if extreme() { "io.github.ratmanz0000.gridcraft.extreme" } else { id_for(current()) }
 }
+
+/// The desktop fork selects its identity at startup. Embedders and the
+/// upstream nightly protocol retain their existing identities.
+pub fn extreme() -> bool {
+    SELECTED.load(Ordering::Acquire) == 1
+}
+
+pub const EXTREME_RELEASES: &str = "https://github.com/ratmanz0000/gridcraft/releases";
 
 pub const fn name_for(channel: Channel) -> &'static str {
     match channel {
@@ -61,7 +69,7 @@ pub const fn name_for(channel: Channel) -> &'static str {
 }
 
 pub fn name() -> &'static str {
-    name_for(current())
+    if extreme() { "GridCraft Extreme" } else { name_for(current()) }
 }
 
 /// The title of a window that shows no document yet: the channel's own name.
@@ -88,7 +96,7 @@ pub fn version_for(channel: Channel, configured: Option<&'static str>) -> &'stat
 }
 
 pub fn version() -> &'static str {
-    version_for(current(), VERSION.get().copied())
+    if extreme() { concat!(env!("CARGO_PKG_VERSION"), "-extreme.1") } else { version_for(current(), VERSION.get().copied()) }
 }
 
 /// The commit a nightly was built from, read back from its version (`…g<sha12>`), if any.

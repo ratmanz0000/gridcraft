@@ -50,6 +50,7 @@ struct LinkBudget {
 
 #[derive(Default)]
 struct RowState {
+    formula_count: usize,
     shared: HashMap<u32, Shared>,
     /// Skip the fallback scan for sheets with no candidate formula left after unwrapping.
     may_keep_google_sheets_fallbacks: bool,
@@ -944,8 +945,9 @@ fn read_craft_cell(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, c: &c
         CraftValue::Date(d) => match parse_iso_datetime(d, cx.date_system) {
             Some(n) => Value::number(n),
             None => {
-                cx.warn("some date cells could not be read");
-                Value::Empty
+                cx.warn("some date cells could not be read as dates and were preserved as text");
+                long = xml::exceeds_cell_text(d);
+                Value::text(&**d)
             }
         },
         CraftValue::Number(n) => Value::Number(*n),
@@ -990,7 +992,8 @@ fn read_craft_cell(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, c: &c
     if py.is_some() {
         record_python_spill(st, sheet, pos);
     }
-    if formula.as_ref().is_some_and(|f| !f.dynamic && f.array.is_none() && f.expr_arc().is_some()) {
+    // The legacy pass parses deferred formulas once names and tables are known.
+    if formula.as_ref().is_some_and(|f| !f.dynamic && f.array.is_none() && (f.expr.is_some() || st.formula_count >= 10_000)) {
         cx.legacy_formulas.push(pos);
     }
     let spilled_from = if formula.is_none() && py.is_none() && !st.shared_copy_refused { dynamic_range(st, pos) } else { None };
@@ -1022,8 +1025,17 @@ fn read_craft_cell(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, c: &c
     // fallback (returned above), a value inside another formula's array, and the cached result of
     // a formula that parses, which opening the workbook calculates again (one that doesn't parse
     // keeps its cached text, and is counted).
-    if long && formula.as_ref().is_none_or(|f| f.expr.is_none()) && matches!(value, Value::Text(_)) {
+    if long && matches!(value, Value::Text(_)) && formula.as_ref().is_none_or(|f| f.expr_arc().is_none()) {
         st.long = st.long.saturating_add(1);
+    }
+    // Expanded shared references need their shifted text, but do not need to
+    // keep the resulting tree for the lifetime of a large sheet.
+    let mut formula = formula;
+    if let Some(fm) = &mut formula {
+        st.formula_count += 1;
+        if st.formula_count > 10_000 && !fm.dynamic && fm.array.is_none() {
+            fm.expr = None;
+        }
     }
     sheet.cells.set(pos, Cell { value, formula: formula.map(Arc::new), style, py });
 }
@@ -1115,6 +1127,8 @@ fn read_craft_formula_text(
         CraftFormulaKind::Normal => {
             if text.is_empty() {
                 None
+            } else if st.formula_count >= 10_000 && !dynamic && !*unwrapped && text.len() <= gridcraft_formula::MAX_FORMULA_LEN {
+                Some(Formula { text: text.strip_prefix('=').unwrap_or(text).to_owned(), expr: None, array: None, dynamic: false })
             } else {
                 Some(Formula::new(text))
             }
@@ -1124,12 +1138,34 @@ fn read_craft_formula_text(
 
 /// `2024-03-15`, `2024-03-15T10:30:00Z`, `10:30:00` → serial.
 pub fn parse_iso_datetime(s: &str, sys: DateSystem) -> Option<f64> {
-    parse_iso_datetime_with(s, |y, m, d| serial_from_ymd(sys, y, m, d))
+    let serial = parse_iso_datetime_with(s, |y, m, d| {
+        // DATE expands small years and rolls excess days over. Neither applies to ISO literals.
+        if !(1900..=9999).contains(&y) || d > i64::from(gridcraft_core::date::days_in_month(y as i32, m as u32)) {
+            return None;
+        }
+        serial_from_ymd(sys, y, m, d)
+    })?;
+    (0.0..gridcraft_core::date::max_serial(sys) as f64 + 1.0).contains(&serial).then_some(serial)
 }
 
 /// [`parse_iso_datetime`] with `ymd` turning the date part (year, month 1–12, day 1–31) into a serial.
 pub(crate) fn parse_iso_datetime_with(s: &str, ymd: impl Fn(i64, i64, i64) -> Option<f64>) -> Option<f64> {
-    let s = s.trim_end_matches('Z');
+    // Convert the instant before mapping its date into the workbook's serial calendar.
+    if s.split_once('T').is_some_and(|(_, clock)| clock.contains(['+', '-'])) {
+        use chrono::{Datelike, Timelike};
+        let stamp = chrono::DateTime::parse_from_rfc3339(s).ok()?;
+        if stamp.offset().local_minus_utc().unsigned_abs() > 14 * 3600 {
+            return None;
+        }
+        let utc = stamp.naive_utc();
+        let date = ymd(utc.year().into(), utc.month().into(), utc.day().into())?;
+        let seconds = f64::from(utc.second()) + f64::from(utc.nanosecond()) / 1e9;
+        return Some(date + time_fraction(utc.hour().into(), utc.minute().into(), seconds));
+    }
+    let s = s.strip_suffix('Z').unwrap_or(s);
+    if s.is_empty() {
+        return None;
+    }
     let (date, time) = match s.split_once('T') {
         Some((d, t)) => (d, Some(t)),
         None if s.contains(':') => ("", Some(s)),
@@ -1141,19 +1177,17 @@ pub(crate) fn parse_iso_datetime_with(s: &str, ymd: impl Fn(i64, i64, i64) -> Op
         let y: i64 = it.next()?.parse().ok()?;
         let m: i64 = it.next()?.parse().ok()?;
         let d: i64 = it.next()?.parse().ok()?;
-        if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        if it.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
             return None;
         }
         serial = ymd(y, m, d)?;
     }
     if let Some(t) = time {
-        // Drop a time-zone offset.
-        let t = t.split(['+']).next().unwrap_or(t);
         let mut it = t.split(':');
         let h: f64 = it.next()?.parse().ok()?;
         let mi: f64 = it.next().unwrap_or("0").parse().ok()?;
         let se: f64 = it.next().unwrap_or("0").parse().ok()?;
-        if !(0.0..24.0).contains(&h) || !(0.0..60.0).contains(&mi) || !(0.0..61.0).contains(&se) {
+        if it.next().is_some() || !(0.0..24.0).contains(&h) || !(0.0..60.0).contains(&mi) || !(0.0..61.0).contains(&se) {
             return None;
         }
         serial += time_fraction(h, mi, se);
@@ -1337,6 +1371,20 @@ mod tests {
         assert_eq!(parse_iso_datetime("06:00:00", DateSystem::D1900), Some(0.25));
         assert_eq!(parse_iso_datetime("garbage", DateSystem::D1900), None);
         assert_eq!(parse_iso_datetime("2024-13-01", DateSystem::D1900), None);
+    }
+
+    #[test]
+    fn typed_date_offsets_preserve_instants() {
+        let parse = |s| parse_iso_datetime(s, DateSystem::D1900);
+        let expected = parse("2025-01-02T10:34:56Z").unwrap();
+        for zone in ["-00:00", "+00:00", "Z"] {
+            assert_eq!(parse_iso_datetime(&format!("2025-01-02T10:34:56{zone}"), DateSystem::D1900), Some(expected));
+        }
+        assert_eq!(parse("2025-01-02T05:04:56-05:30"), Some(expected));
+        assert_eq!(parse("2025-01-02T16:04:56+05:30"), Some(expected));
+        assert_eq!(parse("2025-01-02T23:30:00-01:30"), parse("2025-01-03T01:00:00Z"));
+        assert_eq!(parse("2025-01-02T23:30:00+14:01"), None);
+        assert_eq!(parse("2024-02-29"), Some(45351.0));
     }
 
     fn ctx(pkg: crate::package::Package<'_>) -> Ctx<'_> {

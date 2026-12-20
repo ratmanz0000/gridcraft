@@ -293,7 +293,7 @@ impl GoogleSheetsFallbacks {
     pub(crate) fn record_sheet(&mut self, sheet: &Sheet, known: &dyn Fn(&str) -> bool) {
         for (at, cell) in sheet.cells.iter() {
             let Some(formula) = cell.formula.as_ref().filter(|f| mentions_dummy_function(&f.text)) else { continue };
-            let Some(expr) = formula.expr.as_deref() else { continue };
+            let Some(expr) = formula.expr_arc() else { continue };
             let mut retained = false;
             expr.walk(&mut |e| {
                 let Some(src) = dummy_function_source(e) else { return };

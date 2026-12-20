@@ -339,7 +339,29 @@ impl Dialog {
         Dialog { save: Some(pending), ..Dialog::custom("saveLoss", "Save Workbook", json!({})) }
     }
 
+    fn fixed_width(&self) -> bool {
+        self.name == "textToColumns" && self.values.get("fixedWidth").and_then(Json::as_bool) == Some(true)
+    }
+
+    fn break_positions(&self) -> Option<Vec<u32>> {
+        let mut positions = Vec::new();
+        for token in self.values.get("breakPositions")?.as_str()?.split(',') {
+            let position = token.trim().parse::<u32>().ok()?;
+            if position <= positions.last().copied().unwrap_or(0) || position > 32767 || positions.len() >= 16383 {
+                return None;
+            }
+            positions.push(position);
+        }
+        Some(positions)
+    }
+
+    const INVALID_BREAKS: &'static str = "Enter increasing positions from 1 to 32767, separated by commas.";
+
     pub(crate) fn validate_page_setup_target(&self, app: &SheetApp) -> Result<(), String> {
+        // Shared preflight for both UI and control-channel confirmation.
+        if self.fixed_width() && self.break_positions().is_none() {
+            return Err(app.ui.language.tr(Self::INVALID_BREAKS).into());
+        }
         if self.name == "pageSetup" && (self.page_setup_target.is_none() || self.page_setup_target != app.sheet_key()) {
             return Err("Return to the original worksheet to apply page setup, or cancel and reopen Page Setup.".into());
         }
@@ -761,15 +783,23 @@ impl Dialog {
                 "Convert Text to Columns",
                 "data.textToColumns",
                 vec![
+                    Check { key: "fixedWidth", label: "Fixed width" },
+                    Text { key: "breakPositions", label: "Break positions:" },
+                    Note("Example: 2, 5 splits ABCDEFG into AB, CDE, FG.".into()),
                     Check { key: "tab", label: "Tab" },
                     Check { key: "semicolon", label: "Semicolon" },
                     Check { key: "comma", label: "Text to Columns|Comma" },
                     Check { key: "space", label: "Space" },
                     Text { key: "other", label: "Other:" },
                     Check { key: "treatConsecutive", label: "Treat consecutive delimiters as one" },
+                    Choice {
+                        key: "textQualifier",
+                        label: "Text qualifier",
+                        options: vec![("\"", "Double quote"), ("'", "Single quote"), ("", "None")],
+                    },
                     Text { key: "destination", label: "Destination:" },
                 ],
-                json!({"tab": true, "comma": true, "destination": active}),
+                json!({"tab": true, "comma": true, "textQualifier": "\"", "destination": active}),
             ),
             "fromClipboard" => from_clipboard_form(app, p("at").as_str())?,
             "removeDuplicates" => Dialog::form(
@@ -1255,6 +1285,25 @@ impl Dialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_to_columns_validates_breaks_only_in_fixed_mode() {
+        let mut session = gridcraft_engine::Session::default();
+        session.new_workbook();
+        let mut app = SheetApp::new(session, Default::default());
+        let mut d = Dialog::open(&mut app, "textToColumns", json!({})).unwrap();
+        d.set_value("fixedWidth", json!(true));
+        for invalid in ["", "0", "2,", "2,2", "5,2", "x", "32768"] {
+            d.set_value("breakPositions", json!(invalid));
+            assert!(d.validate_page_setup_target(&app).is_err());
+        }
+        d.set_value("breakPositions", json!("2, 5"));
+        assert!(d.validate_page_setup_target(&app).is_ok());
+        assert_eq!(build_params(&d)["fixedWidths"], json!([2, 5]));
+        d.set_value("fixedWidth", json!(false));
+        assert!(build_params(&d).get("fixedWidths").is_none());
+        assert_eq!(build_params(&d)["delimiters"], json!(["\t", ","]));
+    }
 
     /// The text of the dialog's note.
     fn note(d: &Dialog) -> String {

@@ -202,6 +202,22 @@ mod tests {
     }
 
     #[test]
+    fn russian_lookup_round_trips_canonical_and_pasted_formulas() {
+        let workbook = Workbook::new();
+        let cell = CellRef::parse("E2").unwrap();
+        let locale = Language::Ru.formula_locale();
+        let enter = |text: &str| canonical(text, locale, &workbook, 0, cell).unwrap();
+        let stored = "=VLOOKUP(1.5,$A$2:$B$5,2,FALSE)";
+        assert_eq!(enter("=впр(1,5;$A$2:$B$5;2;ложь)"), stored);
+        assert_eq!(enter(stored), stored);
+        let shown = display(stored, locale, &workbook, 0);
+        assert_eq!(shown, "=ВПР(1,5;$A$2:$B$5;2;ЛОЖЬ)");
+        assert_eq!(enter(&shown), stored);
+        assert_eq!(enter("=ВПР(\"ВПР;ЛОЖЬ\";A2:B5;2;ИСТИНА)"), "=VLOOKUP(\"ВПР;ЛОЖЬ\",A2:B5,2,TRUE)");
+        assert_eq!(enter("ВПР;ЛОЖЬ"), "ВПР;ЛОЖЬ");
+    }
+
+    #[test]
     fn localized_formula_errors_quote_typed_input_and_use_the_active_separator() {
         let formula = "=SUMA(1,2,3)";
         let workbook = Workbook::new();

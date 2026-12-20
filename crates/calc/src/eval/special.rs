@@ -101,6 +101,12 @@ pub fn precedents(wb: &Workbook, sheet: usize, e: &Expr) -> (Vec<Area>, bool) {
 /// [`precedents`] with the defined names resolved through `names`, shared across the formulas of
 /// one graph build.
 pub fn precedents_with(wb: &Workbook, sheet: usize, e: &Expr, names: &mut NameCache) -> (Vec<Area>, bool) {
+    let (areas, dynamic, _) = precedents_for_graph(wb, sheet, e, names);
+    (areas, dynamic)
+}
+
+/// Keep the visibility dependency found during the same walk, including through names.
+pub(crate) fn precedents_for_graph(wb: &Workbook, sheet: usize, e: &Expr, names: &mut NameCache) -> (Vec<Area>, bool, bool) {
     // Room for the formula's list and a few nested ones (a range's operands, a name's
     // definition), without growing.
     let mut taken = Vec::with_capacity(4);
@@ -137,7 +143,7 @@ pub fn precedents_with(wb: &Workbook, sheet: usize, e: &Expr, names: &mut NameCa
     if walk.names_met && !dynamic {
         dynamic = out.iter().any(|a| may_be_cut(&a.range));
     }
-    (out, dynamic)
+    (out, dynamic, walk.budgeted)
 }
 
 /// The references `e` writes, in reading order, with their sheets resolved: each reference where it

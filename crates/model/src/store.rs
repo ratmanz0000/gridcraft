@@ -114,6 +114,10 @@ impl CellStore {
                 .flat_map(move |(row, cols)| cols.range(r.start.col..=r.end.col).map(move |(col, cell)| (CellRef::new(*row, *col), cell)))
         })
     }
+    /// Stored rows in sheet order, without visiting every cell in wide rows.
+    pub fn stored_rows(&self) -> impl Iterator<Item = u32> + '_ {
+        self.bands.values().flat_map(|band| band.rows.keys().copied())
+    }
     pub fn iter(&self) -> impl Iterator<Item = (CellRef, &Cell)> + '_ {
         self.bands
             .values()

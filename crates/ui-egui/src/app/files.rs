@@ -2,7 +2,8 @@ use super::{Json, Notice, NoticeKind, OpenWindow, SaveRequest, SheetApp, clean_e
 
 impl SheetApp {
     pub fn open_path(&mut self, path: &str) {
-        match self.run("file.open", json!({"path": path})) {
+        match self.open_interactive(json!({"path": path})) {
+            Ok(r) if r.get("importing").and_then(Json::as_bool) == Some(true) => {}
             Ok(r) => self.after_open(Some(path), &r),
             // A password-protected workbook: ask for the password; the dialog opens it.
             Err(e) if e.contains(gridcraft_engine::io::PASSWORD_REQUIRED) => self.open_dialog("openPassword", json!({"path": path})),
@@ -104,8 +105,8 @@ impl SheetApp {
             .map(|i| std::mem::take(&mut *i.lock().unwrap_or_else(std::sync::PoisonError::into_inner)))
             .unwrap_or_default();
         for (name, bytes) in arrived {
-            let b64 = gridcraft_engine::io::base64_encode(&bytes);
-            match self.run("file.open", json!({"name": &name, "base64": &b64})) {
+            let bytes = std::sync::Arc::new(bytes);
+            match self.open_inbox(&name, bytes.clone()) {
                 // A file picked from File › Open (web) arrives here: show it, not the Backstage.
                 Ok(r) => {
                     self.backstage = None;
@@ -113,11 +114,11 @@ impl SheetApp {
                 }
                 Err(e) if e.contains(gridcraft_engine::io::PASSWORD_REQUIRED) => {
                     self.backstage = None;
-                    self.open_dialog("openPassword", json!({"name": name, "base64": b64}));
+                    self.open_dialog("openPassword", json!({"name": name, "base64": gridcraft_engine::io::base64_encode(&bytes)}));
                 }
                 Err(e) if e.contains(gridcraft_engine::io::MODIFY_PASSWORD_REQUIRED) => {
                     self.backstage = None;
-                    self.open_dialog("openPassword", json!({"name": name, "base64": b64, "modify": true}));
+                    self.open_dialog("openPassword", json!({"name": name, "base64": gridcraft_engine::io::base64_encode(&bytes), "modify": true}));
                 }
                 Err(e) => self.message = Some(("GridCraft".into(), clean_error(&e))),
             }
@@ -129,7 +130,8 @@ impl SheetApp {
     /// `logic` so a hidden or logic-only frame still saves; the monotonic timestamp check keeps a
     /// forced hidden UI pass from saving the same change twice.
     pub(super) fn autosave(&mut self, ctx: &egui::Context) {
-        let dirty_xlsx = self.session.active().is_some_and(|d| d.is_dirty() && d.path.as_deref().is_some_and(|p| p.ends_with(".xlsx")));
+        let dirty_xlsx =
+            self.session.active().is_some_and(|d| !d.wb.opening_recalc && d.is_dirty() && d.path.as_deref().is_some_and(|p| p.ends_with(".xlsx")));
         // A workbook saved since an agent changed it is the person's again.
         #[cfg(not(target_arch = "wasm32"))]
         {

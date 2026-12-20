@@ -71,7 +71,7 @@ pub(super) fn toggle_filter(s: &mut Session, p: &Json) -> Result<Json> {
                         sh.rows.entry(r).or_default().hidden = true;
                     }
                 }
-                cx.structural = true;
+                cx.filter_changed = true;
             }
             Ok(Json::Null)
         });
@@ -87,7 +87,7 @@ pub(super) fn toggle_filter(s: &mut Session, p: &Json) -> Result<Json> {
                     info.hidden = false;
                 }
             }
-            cx.structural = true;
+            cx.filter_changed = true;
             Ok(json!({"filter": false}))
         });
     }
@@ -212,7 +212,7 @@ pub(super) fn filter_by(s: &mut Session, p: &Json) -> Result<Json> {
             }
         }
         apply_filter(&mut cx.wb, sheet);
-        cx.structural = true;
+        cx.filter_changed = true;
         Ok(Json::Null)
     })?;
     let hidden = s.doc()?.wb.sheet(sheet).map(|sh| sh.rows.values().filter(|r| r.hidden).count()).unwrap_or(0);
@@ -810,7 +810,7 @@ pub(super) fn clear_filter(s: &mut Session, _: &Json) -> Result<Json> {
             a.criteria.clear();
         }
         apply_filter(&mut cx.wb, sheet);
-        cx.structural = true;
+        cx.filter_changed = true;
         Ok(Json::Null)
     })
 }
@@ -821,7 +821,7 @@ pub(super) fn reapply(s: &mut Session, _: &Json) -> Result<Json> {
     crate::cmd::refuse_unless_allowed(s, sheet, "Filtering", |p| p.autofilter)?;
     edit(s, |cx| {
         apply_filter(&mut cx.wb, sheet);
-        cx.structural = true;
+        cx.filter_changed = true;
         Ok(Json::Null)
     })
 }
@@ -835,6 +835,22 @@ pub struct FilterChoice {
     pub value: Option<String>,
     pub identity: Option<String>,
     pub checked: bool,
+    /// Number of eligible rows with this exact identity.
+    pub count: usize,
+    pub date: Option<(i32, u32, u32)>,
+}
+
+/// Match a normalized popup query anywhere in the displayed label.
+pub fn filter_search_matches(label: &str, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let label = label.to_lowercase();
+    if !query.contains(['*', '?']) {
+        return label.contains(query);
+    }
+    let tail = if query.chars().rev().take_while(|&c| c == '~').count() % 2 == 1 { "~*" } else { "*" };
+    crate::cmd::edit::wildcard(&label, &format!("*{query}{tail}"))
 }
 
 /// Builds the `data.filterBy` parameters from the AutoFilter dropdown's `(choice, checked)` state.
@@ -864,27 +880,48 @@ pub fn filter_by_cell_params(wb: &Workbook, sh: &Sheet, c: CellRef, col: &str) -
 
 /// Escapes literal text whose trimmed form is `(Blanks)` or `'...(Blanks)...'` by wrapping one
 /// outer pair of single quotes, keeping `(Blanks)`, `'(Blanks)'`, and `''(Blanks)''` distinct.
-fn escape_reserved_blanks_label(trimmed: &str) -> String {
+fn escape_reserved_blanks_label(trimmed: &str, blanks: &str) -> String {
     let mut inner = trimmed;
     while inner.len() >= 2 && inner.starts_with('\'') && inner.ends_with('\'') {
         inner = &inner[1..inner.len() - 1];
     }
-    if inner.eq_ignore_ascii_case("(Blanks)") { format!("'{trimmed}'") } else { trimmed.to_string() }
+    if inner.eq_ignore_ascii_case("(Blanks)") || (blanks != "(Blanks)" && inner.starts_with('(') && filter_case_key(inner) == filter_case_key(blanks))
+    {
+        format!("'{trimmed}'")
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Distinct checklist entries from rows matching the other columns' criteria.
 /// The current criterion only determines checkboxes, so its unchecked alternatives stay available.
 pub fn filter_choices(wb: &Workbook, sheet: usize, col: u32) -> Vec<FilterChoice> {
-    column_filter_choices(wb, sheet, col, true)
+    filter_choices_localized(wb, sheet, col, std::convert::identity)
+}
+
+/// Translate generated labels only, preserving worksheet strings and criterion identities.
+pub fn filter_choices_localized(wb: &Workbook, sheet: usize, col: u32, tr: impl Fn(&'static str) -> &'static str) -> Vec<FilterChoice> {
+    column_filter_choices(wb, sheet, col, true, tr)
 }
 
 /// Applies edited eligible checklist choices to the whole column's checkbox state, retaining choices hidden by other filters.
 pub fn filter_choices_selection(wb: &Workbook, sheet: usize, col: u32, choices: &[FilterChoice]) -> Vec<FilterChoice> {
+    filter_choices_selection_localized(wb, sheet, col, choices, std::convert::identity)
+}
+
+/// Use the same labels when matching a search against the whole column.
+pub fn filter_choices_selection_localized(
+    wb: &Workbook,
+    sheet: usize,
+    col: u32,
+    choices: &[FilterChoice],
+    tr: impl Fn(&'static str) -> &'static str,
+) -> Vec<FilterChoice> {
     let mut edited: std::collections::BTreeMap<Option<String>, bool> = std::collections::BTreeMap::new();
     for c in choices {
         *edited.entry(c.identity.clone()).or_insert(false) |= c.checked;
     }
-    let mut selection = column_filter_choices(wb, sheet, col, false);
+    let mut selection = column_filter_choices(wb, sheet, col, false, tr);
     for c in &mut selection {
         if let Some(&checked) = edited.get(&c.identity) {
             c.checked = checked;
@@ -899,7 +936,8 @@ pub fn filter_selection(wb: &Workbook, sheet: usize, col: u32, choices: &[(Strin
     for (value, on) in choices {
         *edited.entry(filter_case_key(value)).or_insert(false) |= *on;
     }
-    let mut selection: Vec<(String, bool)> = column_filter_choices(wb, sheet, col, false).into_iter().map(|c| (c.label, c.checked)).collect();
+    let mut selection: Vec<(String, bool)> =
+        column_filter_choices(wb, sheet, col, false, std::convert::identity).into_iter().map(|c| (c.label, c.checked)).collect();
     for (value, on) in &mut selection {
         if let Some(checked) = edited.get(&filter_case_key(value)) {
             *on = *checked;
@@ -908,7 +946,10 @@ pub fn filter_selection(wb: &Workbook, sheet: usize, col: u32, choices: &[(Strin
     selection
 }
 
-fn column_filter_choices(wb: &Workbook, sheet: usize, col: u32, eligible_only: bool) -> Vec<FilterChoice> {
+fn column_filter_choices(wb: &Workbook, sheet: usize, col: u32, eligible_only: bool, tr: impl Fn(&'static str) -> &'static str) -> Vec<FilterChoice> {
+    let blanks = tr("(Blanks)");
+    let (number, text, boolean, error) = (tr("number"), tr("text"), tr("boolean"), tr("error"));
+    let (result, formula, value, formatted_blank) = (tr("result"), tr("formula"), tr("value"), tr("formatted blank"));
     let Some(sh) = wb.sheet(sheet) else { return vec![] };
     let Some(af) = &sh.autofilter else { return vec![] };
     if col < af.range.start.col || col > af.range.end.col {
@@ -934,11 +975,16 @@ fn column_filter_choices(wb: &Workbook, sheet: usize, col: u32, eligible_only: b
         let v = sh.value(c);
         if filter_dropdown_blank(&v) {
             let on = selected.is_none_or(|(i, (crit_off, crit))| prepared.criterion_matches(wb, sh, row, i, *crit_off, crit, false, false, None));
-            seen.entry(None).and_modify(|(_, entry, _)| entry.checked |= on).or_insert((
-                sort_key(&Value::Empty),
-                FilterChoice { label: "(Blanks)".to_string(), value: None, identity: None, checked: on },
-                (String::new(), ""),
-            ));
+            seen.entry(None)
+                .and_modify(|(_, entry, _)| {
+                    entry.checked |= on;
+                    entry.count += 1;
+                })
+                .or_insert((
+                    sort_key(&Value::Empty),
+                    FilterChoice { label: blanks.to_string(), value: None, identity: None, checked: on, count: 1, date: None },
+                    (String::new(), ""),
+                ));
             continue;
         }
         // Each row is formatted once; its label, identity and checkbox all reuse the text.
@@ -960,31 +1006,47 @@ fn column_filter_choices(wb: &Workbook, sheet: usize, col: u32, eligible_only: b
         let has_visible_formula = sh.show_formulas && formula_src.is_some();
         let trimmed = t.trim();
         let disp_empty = trimmed.is_empty();
-        let base_label = if disp_empty { escape_reserved_blanks_label(&val_trimmed) } else { escape_reserved_blanks_label(trimmed) };
+        let base_label = escape_reserved_blanks_label(if disp_empty { &val_trimmed } else { trimmed }, blanks);
         let raw_value = Some(if has_visible_formula || disp_empty { val_trimmed.clone() } else { trimmed.to_string() });
         let sort = if matches!(v, Value::Text(_)) { (1, 0, base_label.to_ascii_lowercase()) } else { sort_key(&v) };
         let kind_label = match v {
-            Value::Number(_) => "number",
-            Value::Text(_) => "text",
-            Value::Bool(_) => "boolean",
-            _ => "error",
+            Value::Number(_) => number,
+            Value::Text(_) => text,
+            Value::Bool(_) => boolean,
+            _ => error,
         };
         let qualifier = if has_visible_formula {
-            format!("result: {val_trimmed}")
+            format!("{result}: {val_trimmed}")
         } else if split_formulas && let Some(ft) = formula_src {
-            format!("formula: ={ft}")
+            format!("{formula}: ={ft}")
         } else if disp_empty {
-            "formatted blank".to_string()
+            formatted_blank.to_string()
         } else if !val_trimmed.eq_ignore_ascii_case(base_label.trim()) {
-            format!("value: {val_trimmed}")
+            format!("{value}: {val_trimmed}")
         } else {
             kind_label.to_string()
         };
-        seen.entry(Some(id.clone())).and_modify(|(_, entry, _)| entry.checked |= on).or_insert((
-            sort,
-            FilterChoice { label: base_label, value: raw_value, identity: Some(id), checked: on },
-            (qualifier, kind_label),
-        ));
+        let date = if let Value::Number(n) = v
+            && !has_visible_formula
+            && crate::display::parsed(&wb.styles.get(sh.style_id(c)).num_fmt).date_shape(n).is_some_and(|(date, _)| date)
+        {
+            gridcraft_core::date::datetime_from_serial(wb.date_system, n).map(|d| (d.year, d.month, d.day))
+        } else {
+            None
+        };
+        seen.entry(Some(id.clone()))
+            .and_modify(|(_, entry, _)| {
+                entry.checked |= on;
+                entry.count += 1;
+                if entry.date != date {
+                    entry.date = None;
+                }
+            })
+            .or_insert((
+                sort,
+                FilterChoice { label: base_label, value: raw_value, identity: Some(id), checked: on, count: 1, date },
+                (qualifier, kind_label),
+            ));
     }
     let mut values: Vec<_> = seen.into_iter().collect();
     values.sort_by(|(id_a, (sort_a, choice_a, _)), (id_b, (sort_b, choice_b, _))| {
@@ -1245,6 +1307,32 @@ mod unicode_filter_tests {
         assert!(!is_hidden(&s, 1) && !is_hidden(&s, 2) && is_hidden(&s, 3), "reapplying the unchanged checklist keeps the same rows");
     }
 
+    #[test]
+    fn menu_masks_match_substrings_and_escaped_literals() {
+        use super::filter_search_matches as matches;
+        assert!(matches("Web-PROD-014", "prod-01?"));
+        assert!(matches("Москва 123 Север", "моск*сев"));
+        assert!(matches("part*2", "~*2"));
+        assert!(!matches("part02", "~*2"));
+        assert!(matches("ab1~cd", "b?~"));
+        assert!(!matches("ab1cd", "b?~"));
+    }
+
+    #[test]
+    fn dropdown_counts_include_blanks_and_follow_other_columns() {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range":"A1","values":[["City","Zone"],["X","a"],["X","b"],[null,"a"],[null,"a"]]})).unwrap();
+        s.execute("data.filter", json!({"range":"A1:B5"})).unwrap();
+        let counts = |s: &Session| {
+            filter_choices(&s.doc().unwrap().wb, 0, 0).into_iter().map(|c| (c.value, c.count)).collect::<std::collections::BTreeMap<_, _>>()
+        };
+        assert_eq!(counts(&s).get(&Some("X".into())), Some(&2));
+        s.execute("data.filterBy", json!({"column":"B","values":["a"]})).unwrap();
+        assert_eq!(counts(&s).get(&Some("X".into())), Some(&1));
+        assert_eq!(counts(&s).get(&None), Some(&2));
+    }
+
     /// Building the dropdown and applying a value criterion format each non-blank cell once (the
     /// dropdown formatted it 4 to 7 times), and the entries stay as they were.
     #[test]
@@ -1280,6 +1368,8 @@ mod unicode_filter_tests {
                 value: identity.map(|_| label.into()),
                 identity: identity.map(Into::into),
                 checked: label != "text" || text_checked,
+                count: 1,
+                date: (label == "3/15/2023").then_some((2023, 3, 15)),
             })
             .to_vec()
         };

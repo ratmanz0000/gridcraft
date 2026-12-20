@@ -275,17 +275,29 @@ impl Graph {
 
     pub(super) fn insert(&mut self, k: Key, node: Node) {
         self.remove(k);
-        let (cells, cols, wide) = Self::entries(&node.areas);
-        for c in cells {
-            self.cell_deps.entry(c).or_default().insert(k);
-        }
-        for (s, c, r0, r1) in cols {
-            self.col_deps.entry((s, c)).or_default().insert(r0, r1, k);
-            self.unsettled_cols.insert((s, c));
-        }
-        for (s, r) in wide {
-            self.wide_deps.entry(s).or_default().insert(r.start.row, r.end.row, (r.start.col, r.end.col, k));
-            self.unsettled_wide.insert(s);
+        self.insert_new(k, node);
+    }
+
+    /// A rebuild visits each address once, so it has no old edges to remove.
+    pub(super) fn insert_new(&mut self, k: Key, node: Node) {
+        if node.areas.iter().all(|a| a.range.is_single()) {
+            // The dependent set already deduplicates repeated references such as A1+A1.
+            for a in &node.areas {
+                self.cell_deps.entry((a.sheet, a.range.start)).or_default().insert(k);
+            }
+        } else {
+            let (cells, cols, wide) = Self::entries(&node.areas);
+            for c in cells {
+                self.cell_deps.entry(c).or_default().insert(k);
+            }
+            for (s, c, r0, r1) in cols {
+                self.col_deps.entry((s, c)).or_default().insert(r0, r1, k);
+                self.unsettled_cols.insert((s, c));
+            }
+            for (s, r) in wide {
+                self.wide_deps.entry(s).or_default().insert(r.start.row, r.end.row, (r.start.col, r.end.col, k));
+                self.unsettled_wide.insert(s);
+            }
         }
         if node.dynamic {
             self.dynamic.insert(k);

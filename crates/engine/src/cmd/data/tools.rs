@@ -112,9 +112,8 @@ pub(super) fn remove_duplicates(s: &mut Session, p: &Json) -> Result<Json> {
     Ok(json!({"removed": removed, "remaining": remaining}))
 }
 
-pub(super) fn text_to_columns(s: &mut Session, p: &Json) -> Result<Json> {
-    let r = target_range(s, p)?;
-    let sheet = target_sheet(s, p)?;
+/// Parse the options once for both preview rows and the actual conversion.
+pub fn column_splitter(p: &Json) -> impl Fn(&str) -> Vec<String> + use<> {
     let mut delims: Vec<char> = p
         .get("delimiters")
         .and_then(Json::as_array)
@@ -126,28 +125,33 @@ pub(super) fn text_to_columns(s: &mut Session, p: &Json) -> Result<Json> {
     let fixed: Option<Vec<usize>> =
         p.get("fixedWidths").and_then(Json::as_array).map(|a| a.iter().filter_map(|x| x.as_u64().map(|v| v as usize)).collect());
     let consecutive = bool_param(p, "treatConsecutive").unwrap_or(false);
-    let quote = str_param(p, "textQualifier").and_then(|q| q.chars().next()).unwrap_or('"');
+    let quote = str_param(p, "textQualifier").map_or(Some('"'), |q| q.chars().next());
+    move |text: &str| match &fixed {
+        Some(w) => {
+            let chars: Vec<char> = text.chars().collect();
+            let mut cuts = vec![0];
+            let mut breaks: Vec<usize> = w.iter().copied().filter(|x| *x > 0 && *x < chars.len()).collect();
+            breaks.sort_unstable();
+            breaks.dedup();
+            cuts.extend(breaks);
+            cuts.push(chars.len());
+            cuts.windows(2).map(|p| chars.get(p[0]..p[1]).map(|s| s.iter().collect::<String>().trim().to_string()).unwrap_or_default()).collect()
+        }
+        None => split_with_qualifier(text, &delims, consecutive, quote),
+    }
+}
+
+pub(super) fn text_to_columns(s: &mut Session, p: &Json) -> Result<Json> {
+    let r = target_range(s, p)?;
+    let sheet = target_sheet(s, p)?;
+    let split = column_splitter(p);
     let dest = cell_param_on(s, p, "destination", sheet)?.unwrap_or(r.start);
     edit(s, |cx| {
         let Some(sh) = cx.wb.sheet(sheet) else { return Ok(()) };
         let mut out: Vec<(CellRef, String)> = Vec::new();
         for (i, row) in (r.start.row..=r.end.row).enumerate() {
             let text = sh.value(CellRef::new(row, r.start.col)).display();
-            let parts: Vec<String> = match &fixed {
-                Some(w) => {
-                    let chars: Vec<char> = text.chars().collect();
-                    let mut cuts = vec![0];
-                    let mut breaks: Vec<usize> = w.iter().copied().filter(|x| *x > 0 && *x < chars.len()).collect();
-                    breaks.sort_unstable();
-                    breaks.dedup();
-                    cuts.extend(breaks);
-                    cuts.push(chars.len());
-                    cuts.windows(2)
-                        .map(|p| chars.get(p[0]..p[1]).map(|s| s.iter().collect::<String>().trim().to_string()).unwrap_or_default())
-                        .collect()
-                }
-                None => split_delimited(&text, &delims, consecutive, quote),
-            };
+            let parts = split(&text);
             for (j, part) in parts.into_iter().enumerate() {
                 out.push((CellRef::new(dest.row + i as u32, dest.col + j as u32), part));
             }
@@ -177,7 +181,11 @@ pub(super) fn text_to_columns(s: &mut Session, p: &Json) -> Result<Json> {
     ok()
 }
 
+#[cfg(test)]
 pub(super) fn split_delimited(text: &str, delims: &[char], consecutive: bool, quote: char) -> Vec<String> {
+    split_with_qualifier(text, delims, consecutive, Some(quote))
+}
+fn split_with_qualifier(text: &str, delims: &[char], consecutive: bool, quote: Option<char>) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_q = false;
@@ -185,11 +193,11 @@ pub(super) fn split_delimited(text: &str, delims: &[char], consecutive: bool, qu
     let mut chars = text.chars().peekable();
     let mut at_start = true;
     while let Some(c) = chars.next() {
-        if c == quote && (in_q || at_start) {
+        if Some(c) == quote && (in_q || at_start) {
             at_start = false;
             last_delim = false;
-            if in_q && chars.peek() == Some(&quote) {
-                cur.push(quote);
+            if in_q && chars.peek() == Some(&c) {
+                cur.push(c);
                 chars.next();
             } else {
                 in_q = !in_q;

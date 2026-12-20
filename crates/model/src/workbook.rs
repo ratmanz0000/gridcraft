@@ -434,6 +434,9 @@ pub struct PhoneticString {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Workbook {
+    /// Runtime-only marker retained by undo snapshots until a complete calculation.
+    #[serde(skip)]
+    pub opening_recalc: bool,
     pub sheets: Vec<Arc<Sheet>>,
     /// Written through [`Workbook::names_mut`] only (see [`DefinedNames`]).
     pub names: DefinedNames,
@@ -855,6 +858,7 @@ impl Workbook {
     /// A new workbook with one sheet, "Sheet1".
     pub fn new() -> Workbook {
         Workbook {
+            opening_recalc: false,
             sheets: vec![Arc::new(Sheet::new("Sheet1"))],
             names: DefinedNames::default(),
             styles: StyleTable::default(),

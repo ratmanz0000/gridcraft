@@ -61,6 +61,22 @@ fn workbook_part_selection_and_validation() {
 }
 
 #[test]
+fn unsupported_typed_dates_survive_as_text() {
+    use gridcraft_core::{CellRef, Value};
+    for literal in ["1800-01-02", "1899-12-31", "0026-01-02", "2023-02-29", "2024-04-31"] {
+        let body = format!(r#"<sheetData><row r="1"><c r="A1" t="d"><v>{literal}</v></c><c r="B1"><v>42</v></c></row></sheetData>"#);
+        let (wb, report) = read_xlsx(&minimal(&body, &[], "", "")).unwrap();
+        assert!(report.warnings.iter().any(|w| w.contains("preserved as text")));
+        let (saved, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+        for book in [&wb, &saved] {
+            let sheet = book.sheet(0).unwrap();
+            assert_eq!(sheet.value(CellRef::new(0, 0)), Value::text(literal));
+            assert_eq!(sheet.value(CellRef::new(0, 1)), Value::Number(42.0));
+        }
+    }
+}
+
+#[test]
 fn huge_coordinates_and_dimensions() {
     let body = r#"<dimension ref="A1:XFD1048576"/><cols><col min="1" max="4000000000" width="1e308"/><col min="0" max="0"/></cols>
       <sheetData><row r="4294967295"><c r="A1"><v>1</v></c></row><row r="2000000"><c r="A2000000"><v>1</v></c></row>

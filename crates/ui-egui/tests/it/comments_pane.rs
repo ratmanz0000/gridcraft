@@ -90,6 +90,24 @@ fn comment_at(h: &Harness, cell: CellRef) -> &Comment {
 }
 
 #[test]
+fn alt_enter_keeps_the_comment_draft_open_until_enter() {
+    let mut h = harness();
+    h.state_mut().open_dialog("comment", json!({"threaded": true}));
+    h.run_steps(4);
+    h.input_mut().events.push(Event::Text("First".into()));
+    h.step();
+    h.key_press_modifiers(Modifiers::ALT, Key::Enter);
+    h.step();
+    assert!(h.state().dialog.is_some());
+    h.input_mut().events.push(Event::Text("Second".into()));
+    h.step();
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert!(h.state().dialog.is_none());
+    assert_eq!(comment_at(&h, CellRef::parse("A1").unwrap()).text, "First\nSecond");
+}
+
+#[test]
 fn a_reply_draft_is_discarded_only_when_its_primary_thread_is_deleted() {
     const PRIMARY: &str = "Primary thread";
     const EARLIER: &str = "Earlier thread";

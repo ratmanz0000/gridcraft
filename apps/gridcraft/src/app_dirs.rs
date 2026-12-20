@@ -25,7 +25,8 @@ pub fn config_dir_for(platform: &str, env: &impl Fn(&str) -> Option<OsString>, n
 }
 
 pub fn config_dir() -> Option<PathBuf> {
-    config_dir_for(std::env::consts::OS, &|key| std::env::var_os(key), crate::launch_profile::current().root())
+    let root = config_dir_for(std::env::consts::OS, &|key| std::env::var_os(key), crate::launch_profile::current().root())?;
+    Some(if gridcraft_ui_egui::channel::extreme() { root.join("Extreme") } else { root })
 }
 
 /// Where the log files live: `logs` in the settings folder, next to `ui.json`.

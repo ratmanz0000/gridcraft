@@ -3392,6 +3392,7 @@ dependencies = [
 name = "gridcraft-xlsx"
 version = "0.20.0"
 dependencies = [
+ "chrono",
  "craft-cfb",
  "craft-csv",
  "craft-drawingml",

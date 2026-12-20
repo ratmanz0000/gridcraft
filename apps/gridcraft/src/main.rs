@@ -576,6 +576,7 @@ fn main() -> eframe::Result<()> {
     // The restart helper a self-update spawns: it finishes the swap and relaunches, then exits.
     // A nightly has no updater, so it never runs this and never inherits a stable swap.
     if !nightly
+        && !gridcraft_ui_egui::channel::extreme()
         && let Some(done) = craft_update::self_update::finish(&gridcraft_ui_egui::UPDATE_APP, &std::env::args_os().skip(1).collect::<Vec<_>>())
     {
         if let Err(e) = done {
@@ -586,7 +587,7 @@ fn main() -> eframe::Result<()> {
     }
     // Before `--` only: everything after it is a file, even one named `--version`.
     if arguments.iter().take_while(|a| *a != "--").any(|a| a == "--version" || a == "-V") {
-        println!("GridCraft {}", gridcraft_ui_egui::channel::version());
+        println!("{} {}", gridcraft_ui_egui::channel::name(), gridcraft_ui_egui::channel::version());
         return Ok(());
     }
     // The control channel is a stable-only service: a nightly window owns no port, writes no

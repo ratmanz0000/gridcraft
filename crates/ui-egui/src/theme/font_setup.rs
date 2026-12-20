@@ -566,6 +566,9 @@ fn build_role_chain(
     let mut chain: Vec<String> = Vec::new();
     let loaded = if system { try_load(&refs) } else { None };
     if let Some(mut fd) = loaded {
+        if matches!(role, CELL | CELL_BOLD | CELL_ITALIC | CELL_BOLD_ITALIC) {
+            crate::fonts::configure_cell_face(&mut fd);
+        }
         // Helvetica Neue Bold's own TrueType hints close Cyrillic е into ө at 13 pt on a Retina
         // screen (#1184). Core Text never runs them, so this draws it the way macOS does.
         if cfg!(target_os = "macos") && role == UI_BOLD {

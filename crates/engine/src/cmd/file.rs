@@ -50,6 +50,25 @@ fn new_workbook(s: &mut Session, p: &Json) -> Result<Json> {
 
 /// Open a file or supplied bytes, then attach its document under the current session region.
 fn open(s: &mut Session, p: &Json) -> Result<Json> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if s.opening.interactive
+        && let Some(path) = str_param(p, "path")
+        && s.opening.ready.as_ref().is_some_and(|(name, _)| name == path)
+        && let Some((name, prepared)) = s.opening.ready.take()
+    {
+        if let Some(i) = s.documents().iter().position(|d| d.path.as_deref() == Some(path)) {
+            s.set_active(i);
+            return Ok(json!({"index":i,"alreadyOpen":true}));
+        }
+        let calc = (prepared.wb.region == s.region() && prepared.wb.write_reservation.is_none()).then_some(prepared.calc);
+        return attach_open(s, p, name, gridcraft_xlsx::Format::Xlsx, prepared.wb, prepared.warnings, calc);
+    }
+    if let Some(bytes) = s.inbox_bytes.take() {
+        let name = str_param(p, "name").unwrap_or("Book.xlsx").to_owned();
+        let format = gridcraft_xlsx::sniff(&bytes);
+        let (wb, warnings) = crate::io::open_bytes(&name, &bytes)?;
+        return attach_open(s, p, name, format, wb, warnings, None);
+    }
     let (name, bytes) = if let Some(b) = str_param(p, "base64") {
         (str_param(p, "name").unwrap_or("Book.xlsx").to_string(), crate::io::base64_decode(b).ok_or_else(|| bad("file.open", "invalid base64"))?)
     } else if let Some(path) = str_param(p, "path") {
@@ -63,8 +82,38 @@ fn open(s: &mut Session, p: &Json) -> Result<Json> {
         s.ui_requests.push(crate::UiRequest::Dialog("open".into(), json!({})));
         return ok();
     };
-    let encrypted = gridcraft_xlsx::sniff(&bytes) == gridcraft_xlsx::Format::Encrypted;
-    let (mut wb, warnings) = crate::io::open_bytes_with(&name, &bytes, str_param(p, "password"), bool_param(p, "csvAsText").unwrap_or(false))?;
+    let format = gridcraft_xlsx::sniff(&bytes);
+    #[cfg(not(target_arch = "wasm32"))]
+    if s.opening.interactive
+        && format == gridcraft_xlsx::Format::Xlsx
+        && bytes.len() >= 1024 * 1024
+        && !s.importing_workbook()
+        && str_param(p, "path").is_some()
+        && p.as_object().is_some_and(|obj| obj.len() == 1)
+    {
+        s.start_import(name, bytes)?;
+        return Ok(json!({"importing":true}));
+    }
+    let start = std::env::var_os("GRIDCRAFT_PROFILE").and_then(|_| gridcraft_core::date::unix_now_ms());
+    let (wb, warnings) = crate::io::open_bytes_with(&name, &bytes, str_param(p, "password"), bool_param(p, "csvAsText").unwrap_or(false))?;
+    if let Some(start) = start
+        && let Some(now) = gridcraft_core::date::unix_now_ms()
+    {
+        eprintln!("  decode workbook {:.1} ms", now - start);
+    }
+    attach_open(s, p, name, format, wb, warnings, None)
+}
+
+fn attach_open(
+    s: &mut Session,
+    p: &Json,
+    name: String,
+    format: gridcraft_xlsx::Format,
+    mut wb: gridcraft_model::Workbook,
+    warnings: Vec<String>,
+    prepared: Option<gridcraft_calc::Calc>,
+) -> Result<Json> {
+    let encrypted = format == gridcraft_xlsx::Format::Encrypted;
     // A password to modify: the right one or a read-only open, or the workbook doesn't open.
     let mut read_only = false;
     if let Some(hash) = wb.write_reservation.as_ref().and_then(|r| r.password.as_ref()) {
@@ -90,7 +139,7 @@ fn open(s: &mut Session, p: &Json) -> Result<Json> {
     };
     let imported =
         matches!(crate::io::FileKind::from_path(&name), Some(crate::io::FileKind::Ods | crate::io::FileKind::Xlsb | crate::io::FileKind::Xls))
-            || matches!(gridcraft_xlsx::sniff(&bytes), gridcraft_xlsx::Format::Ods | gridcraft_xlsx::Format::Xlsb | gridcraft_xlsx::Format::Xls);
+            || matches!(format, gridcraft_xlsx::Format::Ods | gridcraft_xlsx::Format::Xlsb | gridcraft_xlsx::Format::Xls);
     let title = if imported {
         format!("{} (imported).xlsx", std::path::Path::new(&name).file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or("Book"))
     } else {
@@ -107,11 +156,22 @@ fn open(s: &mut Session, p: &Json) -> Result<Json> {
         s.close_document(0);
     }
     // Someone else may have made the file: its active content asks before it runs.
-    let mut doc = DocState::new(wb, path, title, crate::Trust::FromFile);
+    #[cfg(not(target_arch = "wasm32"))]
+    if prepared.is_none() && s.opening.interactive && (encrypted || format == gridcraft_xlsx::Format::Xlsx) {
+        wb.opening_recalc = crate::opening::large_formula_book(&wb);
+    }
+    let mut doc = if let Some(calc) = prepared {
+        DocState::with_calc(wb, calc, path, title, crate::Trust::FromFile)
+    } else if wb.opening_recalc {
+        let _ = gridcraft_model::PIVOT_INDEXER.set(crate::pivot::index_cells);
+        DocState::from_saved(wb, path, title, crate::Trust::FromFile)
+    } else {
+        DocState::new(wb, path, title, crate::Trust::FromFile)
+    };
     if read_only {
         doc.read_only_source = str_param(p, "path").map(str::to_string);
     }
-    if crate::io::FileKind::from_path(&name).is_none() && gridcraft_xlsx::sniff(&bytes) == gridcraft_xlsx::Format::Xlsx {
+    if crate::io::FileKind::from_path(&name).is_none() && format == gridcraft_xlsx::Format::Xlsx {
         doc.content_kind = Some(crate::io::FileKind::Xlsx);
     }
     let i = s.add_document(doc);
@@ -126,7 +186,7 @@ fn open(s: &mut Session, p: &Json) -> Result<Json> {
     }
     let d = s.doc()?;
     Ok(
-        json!({"index": i, "title": d.display_title(), "sheets": d.wb.sheets.iter().map(|s| s.name.clone()).collect::<Vec<_>>(), "warnings": warnings}),
+        json!({"index": i, "recalculating": d.wb.opening_recalc, "title": d.display_title(), "sheets": d.wb.sheets.iter().map(|s| s.name.clone()).collect::<Vec<_>>(), "warnings": warnings}),
     )
 }
 

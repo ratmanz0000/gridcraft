@@ -403,6 +403,10 @@ impl<'h> Evaluator<'h> {
                     }
                     Value::from(Array::row(vals))
                 }
+                Ev::R(areas) if spec.name == "VLOOKUP" && i == 1 => match areas.as_slice() {
+                    [area] => self.read_area_value(area, true),
+                    _ => Value::Error(CellError::Value),
+                },
                 ev => self.deref(ev),
             };
             // Only an argument left out (`f(a,,b)`) is omitted; one that computes a blank is given.

@@ -688,6 +688,16 @@ fn header_footer_section_edits_are_undoable_and_views_are_per_sheet() {
 }
 
 #[test]
+fn fit_columns_preserves_rows_on_a_wide_sheet() {
+    let mut s = s();
+    s.execute("range.setValues", json!({"range": "A1", "values": [vec![1; 30]]})).unwrap();
+    let preview = s.execute("file.printPreview", json!({"fitAxis": "columns"})).unwrap();
+    assert_eq!(preview["pages"], 1);
+    assert_eq!(pdf_of(&mut s, json!({"fitAxis": "columns"})).1, 1);
+    assert!(pdf_of(&mut s, json!({"fitAxis": "rows"})).1 > 1);
+}
+
+#[test]
 fn page_count_300_rows_letter_portrait() {
     let mut s = s();
     let rows: Vec<Vec<Json>> = (1..=300).map(|i| vec![json!(i)]).collect();
@@ -705,6 +715,11 @@ fn page_count_300_rows_letter_portrait() {
     assert!(s.execute("file.printPreview", json!({"page": 8})).is_err());
     // Landscape: 504pt / 15 = 33 rows per page → 10 pages.
     s.execute("pageLayout.pageSetup", json!({"orientation": "landscape"})).unwrap();
+    assert_eq!(pdf_of(&mut s, json!({})).1, 10);
+    // Width-only fitting leaves this narrow, tall sheet paginated vertically.
+    assert_eq!(pdf_of(&mut s, json!({"fitAxis": "columns"})).1, 10);
+    assert_eq!(pdf_of(&mut s, json!({"fitAxis": "rows"})).1, 1);
+    assert_eq!(pdf_of(&mut s, json!({"fitAxis": "sheet"})).1, 1);
     assert_eq!(pdf_of(&mut s, json!({})).1, 10);
     // Fit to one page.
     assert_eq!(pdf_of(&mut s, json!({"fitToPage": true})).1, 1);
@@ -864,6 +879,70 @@ fn page_order_without_breaks_and_with_print_titles() {
                 assert_eq!(page.contains("(A1) Tj"), titles || i == 0, "{order} page {}, titles: {titles}", i + 1);
             }
         }
+    }
+}
+
+#[test]
+fn only_the_first_printed_page_uses_the_cover_header() {
+    let mut s = s();
+    s.execute("cell.set", json!({"cell":"A1","input":"lead"})).unwrap();
+    s.execute("home.insertSheet", json!({"name":"Second"})).unwrap();
+    s.execute("sheet.activate", json!({"sheet":"Second"})).unwrap();
+    s.execute("cell.set", json!({"cell":"A1","input":"body"})).unwrap();
+    s.execute("pageLayout.headerFooter", json!({"firstHeader":"&CCover","evenHeader":"&CEven","differentFirst":true,"differentOddEven":true}))
+        .unwrap();
+    let (book, _) = pdf_of(&mut s, json!({"sheets":"all"}));
+    assert!(contains(&book, "(Even) Tj") && !contains(&book, "(Cover) Tj"));
+    let (single, _) = pdf_of(&mut s, json!({}));
+    assert!(contains(&single, "(Cover) Tj"));
+}
+
+#[test]
+fn print_job_margins_move_centered_sections_without_editing_the_sheet() {
+    let mut s = s();
+    s.execute("cell.set", json!({"cell":"A1","input":"body"})).unwrap();
+    s.execute("pageLayout.headerFooter", json!({"header":"&CCenter","footer":"&CBottom"})).unwrap();
+    let (base, _) = pdf_of(&mut s, json!({}));
+    let job = json!({"marginsMm":[25.4,12.7,20,20,6,7]});
+    let (shifted, _) = pdf_of(&mut s, job.clone());
+    for name in ["Center", "Bottom"] {
+        let dx = text_at(&shifted, name).unwrap().0 - text_at(&base, name).unwrap().0;
+        assert!((dx - 18.0).abs() < 0.02);
+    }
+    let preview = s.execute("file.printPreview", job).unwrap();
+    assert_eq!(preview["pageList"][0]["marginsPt"][0].as_f64(), Some(72.0));
+    assert!(s.execute("file.printPreview", json!({"marginsMm":[1,-2,3,4,5,6]})).is_err());
+    let (again, _) = pdf_of(&mut s, json!({}));
+    assert_eq!(text_at(&again, "Center"), text_at(&base, "Center"));
+}
+
+#[test]
+fn temporary_centering_and_header_space_match_pdf_geometry() {
+    let mut s = s();
+    s.execute("cell.set", json!({"cell":"A1","input":"body"})).unwrap();
+    s.execute("pageLayout.pageSetup", json!({"centerH":false,"centerV":true})).unwrap();
+    let base = json!({"marginsMm":[12.7,12.7,12.7,12.7,6.35,6.35]});
+    let before = s.execute("file.printPreview", base.clone()).unwrap();
+    let mut job = base.clone();
+    job["centerH"] = json!(true);
+    job["centerV"] = json!(false);
+    job["hfHeightMm"] = json!([19.05, 0]);
+    let preview = s.execute("file.printPreview", job.clone()).unwrap();
+    let page = &preview["pageList"][0];
+    assert_eq!(page["centerH"], true);
+    assert_eq!(page["centerV"], false);
+    assert!((page["marginsPt"][2].as_f64().unwrap() - 72.0).abs() < 0.01);
+    assert!((page["marginsPt"][3].as_f64().unwrap() - 36.0).abs() < 0.01);
+    let width = page["contentWidthPt"].as_f64().unwrap();
+    assert!(width > 0.0 && page["contentHeightPt"].as_f64().unwrap() > 0.0);
+    let expected = (page["width"].as_f64().unwrap() - 72.0 - width) / 2.0;
+    let (plain, _) = pdf_of(&mut s, base.clone());
+    let (centered, _) = pdf_of(&mut s, job);
+    let dx = text_at(&centered, "body").unwrap().0 - text_at(&plain, "body").unwrap().0;
+    assert!((f64::from(dx) - expected).abs() < 0.02);
+    assert_eq!(before, s.execute("file.printPreview", base).unwrap());
+    for heights in [json!([1]), json!([-1, 0]), json!([0, 509]), json!([0, "x"])] {
+        assert!(s.execute("file.printPreview", json!({"hfHeightMm":heights})).is_err());
     }
 }
 

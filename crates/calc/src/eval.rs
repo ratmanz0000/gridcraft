@@ -25,9 +25,9 @@ pub use format::r1c1_to_a1;
 #[cfg(test)]
 pub(crate) use special::{
     AREAS_SIFTED, BOUND_NAMES_COMPARED, BOXES_LOOKED_AT, MAX_BUILD_NAME_AREAS, MAX_BUILD_NAME_TEXT, MAX_NAME_AREAS, NAME_DEPTH, NAME_INDEXES_BUILT,
-    NAME_LOOKUPS_SCANNED, SCANNED_UP_TO,
+    NAME_LOOKUPS_SCANNED, SCANNED_UP_TO, precedents_with,
 };
-pub(crate) use special::{NameCache, NameLookup, precedents_with};
+pub(crate) use special::{NameCache, NameLookup, precedents_for_graph};
 pub use special::{SPECIAL_FUNCTIONS, is_known_function, precedents, references_in_order, resized_sum_range};
 
 /// Largest array a reference may expand to.
@@ -234,6 +234,10 @@ pub(crate) fn stack_position() -> usize {
 
 /// What the evaluator needs from its surroundings.
 pub trait Host {
+    /// Lookup indexes may only be shared by evaluations of the same calculation pass.
+    fn lookup_cache(&mut self) -> Option<&mut gridcraft_functions::LookupCache> {
+        None
+    }
     fn workbook(&self) -> &Workbook;
     /// The current value of a cell (evaluating it first if it is dirty).
     fn cell_value(&mut self, sheet: usize, c: CellRef) -> Value;
@@ -248,6 +252,15 @@ pub trait Host {
     /// Values of a block, row-major. Hosts can override with a sparse fast path.
     fn range_values(&mut self, sheet: usize, range: RangeRef) -> Vec<Value> {
         range.iter().map(|c| self.cell_value(sheet, c)).collect()
+    }
+    /// Hosts may share large, immutable blocks within a calculation pass.
+    /// Called only after charging the full work for this read.
+    fn shared_block(&mut self, _sheet: usize, _range: RangeRef) -> Option<Arc<Array>> {
+        None
+    }
+    /// A reusable dense VLOOKUP table, or None to perform the ordinary range read.
+    fn lookup_table(&mut self, _sheet: usize, _range: RangeRef) -> Option<Value> {
+        None
     }
     /// Finds the smallest rectangle covering the non-empty cells of a block without reading its
     /// full grid. The outer `None` leaves the read to `range_values`. `Some(None)` means all blank.
@@ -334,6 +347,10 @@ struct FnCtx<'a, 'h> {
 }
 
 impl Ctx for FnCtx<'_, '_> {
+    fn lookup_cache(&mut self) -> Option<&mut gridcraft_functions::LookupCache> {
+        self.ev.host.lookup_cache()
+    }
+
     fn date_system(&self) -> gridcraft_core::DateSystem {
         self.ev.host.workbook().date_system
     }
@@ -548,6 +565,10 @@ impl<'h> Evaluator<'h> {
     }
 
     pub fn area_value(&mut self, a: &Area) -> Value {
+        self.read_area_value(a, false)
+    }
+
+    fn read_area_value(&mut self, a: &Area, lookup_table: bool) -> Value {
         if a.range.is_single() {
             return self.host.cell_value(a.sheet, a.range.start);
         }
@@ -560,6 +581,15 @@ impl<'h> Evaluator<'h> {
         }
         if !self.spend((h as u64) * (w as u64)) {
             return Value::Error(CellError::Calc);
+        }
+        // Charge the same work for every read, including cache hits.
+        if lookup_table && let Some(table) = self.host.lookup_table(a.sheet, range) {
+            return table;
+        }
+        if h * w >= 1_024
+            && let Some(block) = self.host.shared_block(a.sheet, range)
+        {
+            return Value::Array(block);
         }
         let data = self.host.range_values(a.sheet, range);
         Array::new(h, w, data).map(Value::from).unwrap_or(Value::Error(CellError::Value))

@@ -378,6 +378,8 @@ pub struct Ctx<'a> {
     /// resynchronized, array formulas are still checked): for edits that change only what a
     /// function reads, like sheet protection.
     pub recalc_all: bool,
+    /// Only filter criteria and row visibility changed, leaving the graph intact.
+    filter_changed: bool,
     pub sel: &'a mut Selection,
     /// Rows whose automatic height should be recomputed (sheet, row).
     pub fit_rows: Vec<(usize, u32)>,
@@ -428,6 +430,7 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
         changed: Vec::new(),
         structural: false,
         recalc_all: false,
+        filter_changed: false,
         sel: &mut sel,
         fit_rows: Vec::new(),
         protection_checked: false,
@@ -437,7 +440,7 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
         entry: false,
     };
     let r = f(&mut ctx)?;
-    let Ctx { mut wb, mut changed, structural, recalc_all, mut fit_rows, protection_checked, edits, rebuild_deps, grown, .. } = ctx;
+    let Ctx { mut wb, mut changed, structural, recalc_all, filter_changed, mut fit_rows, protection_checked, edits, rebuild_deps, grown, .. } = ctx;
     // Equations whose source changed (or that arrived without a layout, as from a paste) are
     // laid out here, so painting only ever reads the cache.
     wb.refresh_equations();
@@ -466,8 +469,10 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
     if let Some(t0) = t0 {
         eprintln!("commit: edit {:?}, {} changed", since(t0), changed.len());
     }
-    if structural || recalc_all {
+    if structural || recalc_all || (filter_changed && (!changed.is_empty() || rebuild_deps)) {
         d.calc.recalc_all(&mut wb);
+    } else if filter_changed {
+        d.calc.filter_changed(&mut wb);
     } else {
         let mut seeds = changed;
         if rebuild_deps {

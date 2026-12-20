@@ -18,6 +18,8 @@ pub mod fill;
 pub mod io;
 pub mod links;
 pub mod macros;
+#[cfg(not(target_arch = "wasm32"))]
+mod opening;
 pub mod outline;
 pub mod paper;
 pub mod pivot;
@@ -591,6 +593,9 @@ pub type TextWidth = Arc<dyn Fn(&str, &model::Font, bool) -> f32 + Send + Sync>;
 
 #[derive(Default)]
 pub struct Session {
+    inbox_bytes: Option<Arc<Vec<u8>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    opening: opening::Queue,
     docs: Vec<DocState>,
     /// Index in `docs` of the active window's workbook.
     active: usize,
@@ -996,6 +1001,10 @@ impl Session {
     /// Panics inside commands are caught and reported; the workbook is restored.
     pub fn execute(&mut self, id: &str, params: Json) -> Result<Json> {
         let (spec, query) = self.prepare_command(id)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(id, "file.save" | "file.saveAs" | "file.saveBytes" | "file.exportCsv" | "file.exportHtml" | "file.exportPdf" | "file.print") {
+            self.finish_open_for_output()?;
+        }
         // Independent preference commands during a paused debug run must survive
         // a later macro rollback. Steps execute with the debugger's machine out.
         let external_zoom = (self.depth == 0 && id != "macro.debug" && self.macro_debug.as_ref().is_some_and(|d| !d.stepping()))
@@ -1427,6 +1436,28 @@ impl Session {
         self.groups.extend(later.filter(|o| o.doc != g.doc));
         self.group_epoch = self.group_epoch.wrapping_add(1);
         Ok(g)
+    }
+
+    /// File-picker data never needs a JSON/base64 round trip for an ordinary open.
+    pub fn open_inbox(&mut self, name: &str, bytes: Arc<Vec<u8>>) -> std::result::Result<Json, String> {
+        self.inbox_bytes = Some(bytes);
+        let result = self.open_interactive(serde_json::json!({"name":name}));
+        self.inbox_bytes = None;
+        result
+    }
+
+    /// Desktop callers poll the session each frame. Automation keeps synchronous open.
+    pub fn open_interactive(&mut self, params: Json) -> std::result::Result<Json, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.opening.interactive = true;
+        }
+        let result = self.run("file.open", params);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.opening.interactive = false;
+        }
+        result
     }
 
     pub fn run(&mut self, id: &str, params: Json) -> std::result::Result<Json, String> {

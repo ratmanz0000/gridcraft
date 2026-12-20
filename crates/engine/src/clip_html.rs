@@ -285,7 +285,7 @@ fn decode(raw: &str) -> String {
         rest = rest.get(amp..).unwrap_or_default();
         // `.min(len)` (not an `unwrap_or(rest)`) — a `get(..12)` that fails on a multibyte
         // boundary used to fall back to the complete suffix, re-scanning per '&'.
-        let semi = rest.get(..ENTITY_WINDOW.min(rest.len())).and_then(|w| w.find(';'));
+        let semi = rest.bytes().take(ENTITY_WINDOW).position(|b| b == b';');
         let entity = semi.and_then(|e| rest.get(1..e));
         let ch = entity.and_then(|e| match e {
             "amp" => Some('&'),
@@ -294,6 +294,58 @@ fn decode(raw: &str) -> String {
             "quot" => Some('"'),
             "apos" => Some('\''),
             "nbsp" => Some('\u{a0}'),
+            "alpha" => Some('α'),
+            "Alpha" => Some('Α'),
+            "beta" => Some('β'),
+            "Beta" => Some('Β'),
+            "gamma" => Some('γ'),
+            "Gamma" => Some('Γ'),
+            "delta" => Some('δ'),
+            "Delta" => Some('Δ'),
+            "epsilon" => Some('ε'),
+            "Epsilon" => Some('Ε'),
+            "zeta" => Some('ζ'),
+            "Zeta" => Some('Ζ'),
+            "eta" => Some('η'),
+            "Eta" => Some('Η'),
+            "theta" => Some('θ'),
+            "Theta" => Some('Θ'),
+            "iota" => Some('ι'),
+            "Iota" => Some('Ι'),
+            "kappa" => Some('κ'),
+            "Kappa" => Some('Κ'),
+            "lambda" => Some('λ'),
+            "Lambda" => Some('Λ'),
+            "mu" => Some('μ'),
+            "Mu" => Some('Μ'),
+            "nu" => Some('ν'),
+            "Nu" => Some('Ν'),
+            "xi" => Some('ξ'),
+            "Xi" => Some('Ξ'),
+            "omicron" => Some('ο'),
+            "Omicron" => Some('Ο'),
+            "pi" => Some('π'),
+            "Pi" => Some('Π'),
+            "rho" => Some('ρ'),
+            "Rho" => Some('Ρ'),
+            "sigma" => Some('σ'),
+            "Sigma" => Some('Σ'),
+            "tau" => Some('τ'),
+            "Tau" => Some('Τ'),
+            "upsilon" => Some('υ'),
+            "Upsilon" => Some('Υ'),
+            "phi" => Some('φ'),
+            "Phi" => Some('Φ'),
+            "chi" => Some('χ'),
+            "Chi" => Some('Χ'),
+            "psi" => Some('ψ'),
+            "Psi" => Some('Ψ'),
+            "omega" => Some('ω'),
+            "Omega" => Some('Ω'),
+            "sigmaf" => Some('ς'),
+            "thetasym" => Some('ϑ'),
+            "upsih" => Some('ϒ'),
+            "piv" => Some('ϖ'),
             _ => {
                 let n = e
                     .strip_prefix("#x")
@@ -318,7 +370,7 @@ fn decode(raw: &str) -> String {
     let mut text = String::with_capacity(out.len());
     let mut space = false;
     for c in out.chars() {
-        if c.is_whitespace() && c != '\u{a0}' {
+        if c.is_ascii_whitespace() {
             space = true;
             continue;
         }
@@ -402,6 +454,8 @@ mod tests {
         assert_eq!(decode("&#38;"), "&");
         assert_eq!(decode("&#x266A;"), "\u{266A}");
         assert_eq!(decode("a&amp;b&nbsp;c"), "a&b\u{a0}c");
+        assert_eq!(decode("&alpha;άάά&Delta;&Omega;&amp;alpha;"), "αάάάΔΩ&alpha;");
+        assert_eq!(decode("A&#8239;B&#8201;C&#8199;D  E"), "A\u{202f}B\u{2009}C\u{2007}D E");
         assert_eq!(decode("amp&"), "amp&");
     }
 

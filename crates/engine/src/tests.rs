@@ -9179,6 +9179,27 @@ mod python_commands;
 mod python_files;
 
 #[test]
+fn lookup_across_sheets_uses_first_remaining_duplicate_after_delete_and_undo() {
+    let mut s = s();
+    s.execute("home.insertSheet", json!({"name":"Prices"})).unwrap();
+    s.execute("sheet.activate", json!({"sheet":"Prices"})).unwrap();
+    s.execute("range.setValues", json!({"range":"A1","values":[["key","price"],["яблоко",10],["ЯБЛОКО",20]]})).unwrap();
+    s.execute("sheet.activate", json!({"sheet":"Sheet1"})).unwrap();
+    for at in ["B1", "B2", "B3"] {
+        s.execute("cell.set", json!({"cell":at,"input":"=VLOOKUP(\"Яблоко\",Prices!$A$1:$B$100,2,FALSE)"})).unwrap();
+    }
+    assert_eq!(v(&s, "B3"), Value::Number(10.));
+    for (command, params, expected) in
+        [("home.deleteRows", json!({"sheet":"Prices","rows":"2:2"}), 20.), ("edit.undo", json!({}), 10.), ("edit.redo", json!({}), 20.)]
+    {
+        s.execute(command, params).unwrap();
+        for at in ["B1", "B2", "B3"] {
+            assert_eq!(v(&s, at), Value::Number(expected), "{command} {at}");
+        }
+    }
+}
+
+#[test]
 fn text_to_columns_keeps_a_mid_field_quote() {
     let mut s = s();
     s.execute("cell.set", json!({"cell": "A1", "input": "'5\" pipe,abc"})).unwrap();
@@ -9188,6 +9209,77 @@ fn text_to_columns_keeps_a_mid_field_quote() {
 }
 
 mod seams;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn staged_desktop_open_keeps_edits_to_the_previous_workbook() {
+    let mut session = s();
+    let original = session.doc().unwrap().uid;
+    let bytes = gridcraft_xlsx::write_xlsx(&gridcraft_model::Workbook::new()).unwrap();
+    session.start_import("prepared.xlsx".into(), bytes).unwrap();
+    session.execute("cell.set", json!({"cell":"A1","input":"37"})).unwrap();
+    let path = loop {
+        if let Some(path) = session.poll_import().unwrap() {
+            break path;
+        }
+        std::thread::yield_now();
+    };
+    assert_eq!(session.doc().unwrap().uid, original);
+    session.open_interactive(json!({"path":path})).unwrap();
+    assert_ne!(session.doc().unwrap().uid, original);
+    let index = session.document_index(original).unwrap();
+    session.set_active(index);
+    assert_eq!(v(&session, "A1"), Value::Number(37.0));
+    assert!(session.doc().unwrap().is_dirty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn interactive_xlsx_shows_cached_values_before_background_publication() {
+    use gridcraft_model::{Cell, Formula, Workbook};
+    let mut wb = Workbook::new();
+    let sheet = wb.sheet_mut(0).unwrap();
+    for row in 0..10_001 {
+        sheet.cells.set(CellRef::new(row, 0), Cell { value: Value::Number(99.0), ..Cell::formula(Formula::new("=2+2")) });
+    }
+    let bytes = gridcraft_xlsx::write_xlsx(&wb).unwrap();
+    let mut session = Session::new();
+    session.open_interactive(json!({"name":"cached.xlsx","base64":crate::io::base64_encode(&bytes)})).unwrap();
+    assert_eq!(v(&session, "A1"), Value::Number(99.0));
+    assert!(session.poll_open_recalc().unwrap());
+    while session.poll_open_recalc().unwrap() {
+        std::thread::yield_now();
+    }
+    assert_eq!(v(&session, "A10001"), Value::Number(4.0));
+    assert!(!session.doc().unwrap().is_dirty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn opening_recalculation_preserves_edits_and_save_state() {
+    use gridcraft_model::{Cell, Formula, Workbook};
+    for edit in [false, true] {
+        let mut wb = Workbook::new();
+        wb.opening_recalc = true;
+        let sheet = wb.sheet_mut(0).unwrap();
+        sheet.set_value(CellRef::new(0, 0), Value::Number(2.0));
+        sheet.cells.set(CellRef::new(0, 1), Cell { value: Value::Number(99.0), ..Cell::formula(Formula::new("=A1*2")) });
+        let mut session = Session::new();
+        session.add_document(crate::DocState::from_saved(wb, None, "saved".into(), crate::Trust::FromFile));
+        assert!(session.poll_open_recalc().unwrap());
+        assert_eq!(v(&session, "B1"), Value::Number(99.0));
+        if edit {
+            session.execute("cell.set", json!({"cell":"A1","input":"3"})).unwrap();
+        }
+        session.execute("file.saveBytes", json!({"format":"xlsx"})).unwrap();
+        while session.poll_open_recalc().unwrap() {
+            std::thread::yield_now();
+        }
+        assert_eq!(v(&session, "B1"), Value::Number(if edit { 6.0 } else { 4.0 }));
+        assert_eq!(session.doc().unwrap().is_dirty(), edit);
+        assert!(!session.doc().unwrap().wb.opening_recalc);
+    }
+}
 
 #[test]
 fn a_saved_workbook_keeps_its_values_until_an_edit_reaches_them() {

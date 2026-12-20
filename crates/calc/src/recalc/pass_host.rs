@@ -17,13 +17,22 @@ const MAX_ITERATION_WORK: usize = 10_000_000;
 /// A block's results by last row: its sum and count, or `None` when it can't be summed from constants.
 type BlockSums = std::collections::BTreeMap<u32, Option<(f64, u64)>>;
 
+#[derive(Default)]
+struct BlockReads {
+    requests: u32,
+    values: Option<std::sync::Arc<Array>>,
+}
+
 pub(super) struct PassHost<'a> {
+    blocks: HashMap<(usize, RangeRef), BlockReads>,
+    held_cells: u64,
+    scan_credit: u64,
+    lookup_cache: gridcraft_functions::LookupCache,
     wb: &'a Workbook,
     exprs: &'a HashMap<Key, std::sync::Arc<Expr>>,
     pub(super) results: HashMap<Key, Value>,
     pub(super) saved_formulas: Option<&'a HashMap<Key, SavedFormula>>,
     pub(super) retained: Option<&'a mut HashMap<Key, SavedFormulaReason>>,
-    pending: HashSet<Key>,
     in_progress: HashSet<Key>,
     /// New spills found during the pass: anchor → array.
     pub(super) spills: HashMap<Key, std::sync::Arc<Array>>,
@@ -62,6 +71,8 @@ pub(super) struct PassHost<'a> {
     /// Number of value slots allocated by dense range reads.
     #[cfg(test)]
     pub(super) materialized_range_cells: usize,
+    /// Constant VLOOKUP areas shared only while this host borrows the immutable workbook.
+    lookup_tables: Vec<(usize, RangeRef, Value)>,
     /// The formulas in `cycles`.
     cycle_seen: HashSet<Key>,
     /// Iterative calculation: a circular reference reads the cell's previous value instead of
@@ -89,8 +100,8 @@ pub(super) struct PassHost<'a> {
     /// has a formula, a Python cell, an error value or a spilled value, so every longer one has too).
     sums: HashMap<(usize, CellRef, u32), BlockSums>,
     /// The kept results of the Python cells in the pass: a Python cell isn't evaluated, its
-    /// result is laid out (an array spills from the cell, as a formula's does). Each one is in
-    /// `pending` until it is laid out, so a formula that reads it first gets its new value.
+    /// result is laid out (an array spills from the cell, as a formula's does). A reader
+    /// consults this map even before the result is laid out.
     python: HashMap<Key, Value>,
     /// Finds the workbook's names for the round (see [`NameLookup`]); built again in each round.
     name_lookup: NameLookup,
@@ -104,14 +115,30 @@ pub(super) struct PassHost<'a> {
 }
 
 impl<'a> PassHost<'a> {
+    pub(super) fn calculate_order(&mut self, dirty: &[Key]) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.iterate && self.precision.is_none() && self.saved_formulas.is_none() && self.python.is_empty() {
+            super::parallel::precalculate(self.wb, dirty, self.exprs, &mut self.results);
+        }
+        let precomputed = !self.results.is_empty();
+        for &key in dirty {
+            if !precomputed || !self.results.contains_key(&key) {
+                self.calculate(key);
+            }
+        }
+    }
+
     pub(super) fn new(wb: &'a Workbook, exprs: &'a HashMap<Key, std::sync::Arc<Expr>>, rng: &'a mut u64, now: f64) -> Self {
         PassHost {
+            blocks: HashMap::default(),
+            held_cells: 0,
+            scan_credit: 0,
+            lookup_cache: gridcraft_functions::LookupCache::default(),
             wb,
             exprs,
             results: HashMap::with_capacity_and_hasher(exprs.len(), Default::default()),
             saved_formulas: None,
             retained: None,
-            pending: exprs.keys().copied().collect(),
             in_progress: HashSet::default(),
             spills: HashMap::default(),
             spill_index: SpillIndex::default(),
@@ -132,6 +159,7 @@ impl<'a> PassHost<'a> {
             spill_visits: 0,
             #[cfg(test)]
             materialized_range_cells: 0,
+            lookup_tables: Vec::new(),
             cycle_seen: HashSet::default(),
             iterate: false,
             prev: HashMap::default(),
@@ -152,7 +180,6 @@ impl<'a> PassHost<'a> {
     /// Adds the dirty Python cells of the pass and their kept results: like the formulas, they
     /// are pending until laid out, so every read path calculates them before reading them.
     pub(super) fn with_python(mut self, python: HashMap<Key, Value>) -> Self {
-        self.pending.extend(python.keys().copied());
         self.python = python;
         self
     }
@@ -321,6 +348,12 @@ impl PassHost<'_> {
         }
     }
 
+    // Membership is fixed for this pass, including when an iteration temporarily removes
+    // a result. The two source maps already contain both waiting and completed cells.
+    fn in_pass(&self, key: &Key) -> bool {
+        self.exprs.contains_key(key) || self.python.contains_key(key)
+    }
+
     fn compute(&mut self, k: Key) -> Value {
         if let Some(v) = self.results.get(&k) {
             let v = v.clone();
@@ -423,7 +456,6 @@ impl PassHost<'_> {
         };
         self.depth -= 1;
         self.in_progress.remove(&k);
-        self.pending.remove(&k);
         if self.iterate {
             self.stack.pop();
             if self.taint {
@@ -494,7 +526,6 @@ impl PassHost<'_> {
     /// blocked, malformed or larger than [`gridcraft_model::python::MAX_RESULT_CELLS`] (only a
     /// crafted file holds one), which shows `#SPILL!`.
     fn python_result(&mut self, k: Key, result: Value) -> Value {
-        self.pending.remove(&k);
         let v = match result {
             Value::Array(a) => {
                 let sane = a.rows >= 1
@@ -559,7 +590,6 @@ impl PassHost<'_> {
         let mut passes = 1u32;
         while passes < max_iterations.min(max_passes) && !self.converged(max_change) {
             self.prev = again.iter().filter_map(|k| self.results.remove(k).map(|v| (*k, v))).collect();
-            self.pending = set.clone();
             let gone: Vec<Key> = self.spills.keys().filter(|a| set.contains(a)).copied().collect();
             for a in gone {
                 self.spills.remove(&a);
@@ -614,6 +644,52 @@ fn fit_to_range(v: Value, range: RangeRef) -> Value {
 }
 
 impl Host for PassHost<'_> {
+    fn shared_block(&mut self, sheet: usize, range: RangeRef) -> Option<std::sync::Arc<Array>> {
+        // A growing reference (A$1:A2, A$1:A3, ...) must not retain a dense copy per formula.
+        const MAX_TRACKED: usize = 65_536;
+        const MAX_HELD: u64 = 4_194_304;
+        if self.iterate || self.one_shot || self.suspend.is_some() || self.cycle {
+            return None;
+        }
+        let key = (sheet, range);
+        if self.blocks.len() >= MAX_TRACKED && !self.blocks.contains_key(&key) {
+            return None;
+        }
+        let info = self.blocks.entry(key).or_default();
+        if let Some(values) = &info.values {
+            return Some(values.clone());
+        }
+        let count = u64::from(range.height()) * u64::from(range.width());
+        self.scan_credit = self.scan_credit.saturating_add(count);
+        info.requests = info.requests.saturating_add(1);
+        if info.requests < 2 || !info.requests.is_power_of_two() || self.held_cells + count > MAX_HELD {
+            return None;
+        }
+        let sh = self.wb.sheet(sheet)?;
+        if !sh.spill_ranges.is_empty() || !sh.spill.is_empty() {
+            return None;
+        }
+        // The first read has normally resolved dependencies already. Only freeze a block
+        // if every possible spill anchor above and to its left has a final scalar value.
+        // Scans are paid for by actual reads, including when many different blocks compete.
+        let cost = self.exprs.capacity() as u64 + self.python.capacity() as u64 + self.spills.capacity() as u64;
+        self.scan_credit = self.scan_credit.checked_sub(cost)?;
+        let reaches = |&(si, c): &Key| si == sheet && c.row <= range.end.row && c.col <= range.end.col;
+        if self.spills.keys().any(reaches) || self.exprs.keys().chain(self.python.keys()).any(|k| reaches(k) && !self.results.contains_key(k)) {
+            return None;
+        }
+        // No recursion here: any formula or Python cell inside has its final result.
+        let data = self.range_values(sheet, range);
+        let block = std::sync::Arc::new(Array::new(range.height() as usize, range.width() as usize, data)?);
+        self.held_cells += count;
+        self.blocks.entry(key).or_default().values = Some(block.clone());
+        Some(block)
+    }
+
+    fn lookup_cache(&mut self) -> Option<&mut gridcraft_functions::LookupCache> {
+        Some(&mut self.lookup_cache)
+    }
+
     fn workbook(&self) -> &Workbook {
         self.wb
     }
@@ -642,7 +718,7 @@ impl Host for PassHost<'_> {
     }
     fn spill_range(&mut self, sheet: usize, anchor: CellRef) -> Option<RangeRef> {
         let k = (sheet, anchor);
-        if !(self.pending.contains(&k) || self.results.contains_key(&k)) {
+        if !self.in_pass(&k) {
             return self.wb.sheet(sheet)?.spill_ranges.get(&anchor).copied();
         }
         // Recalculated in this pass: its new array, unless something blocks it (#SPILL!).
@@ -662,7 +738,7 @@ impl Host for PassHost<'_> {
     }
     fn cell_value(&mut self, sheet: usize, c: CellRef) -> Value {
         let k = (sheet, c);
-        if self.pending.contains(&k) || self.results.contains_key(&k) {
+        if self.in_pass(&k) {
             return self.compute(k);
         }
         // A cell covered by a spill computed in this pass. Where several overlap, the first in
@@ -681,6 +757,46 @@ impl Host for PassHost<'_> {
         }
         self.wb.sheet(sheet).map(|s| s.value(c)).unwrap_or_default()
     }
+    fn lookup_table(&mut self, sheet: usize, range: RangeRef) -> Option<Value> {
+        const MAX_TABLES: usize = 16;
+        const MAX_SLOTS: usize = 1_048_576;
+        let (rows, cols) = (range.height() as usize, range.width() as usize);
+        let slots = rows.checked_mul(cols)?;
+        if slots > MAX_SLOTS || self.iterate || self.cycle || self.suspend.is_some() {
+            return None;
+        }
+        // A computed lookup table can become immutable after the first read.
+        // Reuse it before scanning the source for formulas on each lookup.
+        if let Some(block) = self.blocks.get(&(sheet, range)).and_then(|b| b.values.as_ref()) {
+            return Some(Value::Array(block.clone()));
+        }
+        // Check on hits too: an anchor outside the table can spill into it later in this pass.
+        if self.range_has_spill(sheet, range) {
+            return None;
+        }
+        let mut remaining = MAX_SLOTS;
+        for (si, area, table) in &self.lookup_tables {
+            if *si == sheet && *area == range {
+                return Some(table.clone());
+            }
+            if let Value::Array(array) = table {
+                remaining = remaining.saturating_sub(array.data.len());
+            }
+        }
+        if self.lookup_tables.len() >= MAX_TABLES || slots > remaining {
+            return None;
+        }
+        // No calls to compute are allowed while populating a shared table. In particular,
+        // don't freeze interim cycle results or bypass dependencies on a later read.
+        let sh = self.wb.sheet(sheet)?;
+        if sh.cells.iter_range(range).any(|(_, c)| c.formula.is_some() || c.py.is_some() || matches!(c.value, Value::Error(_) | Value::Array(_))) {
+            return None;
+        }
+        let table = Value::from(Array::new(rows, cols, self.range_values(sheet, range))?);
+        self.lookup_tables.push((sheet, range, table.clone()));
+        Some(table)
+    }
+
     fn range_values(&mut self, sheet: usize, range: RangeRef) -> Vec<Value> {
         let (h, w) = (range.height() as usize, range.width() as usize);
         #[cfg(test)]
@@ -794,9 +910,9 @@ impl Host for PassHost<'_> {
         let sh = self.wb.sheet(sheet)?;
         // When fewer calculations are in play than cells to inspect, check their coordinates
         // first. A formula near the bottom of a dense range would otherwise cost two walks.
-        let pass_cells = self.pending.len() + self.results.len();
+        let pass_cells = self.exprs.len().saturating_add(self.python.len());
         let checked_pass = (pass_cells as u64) < range.count() && pass_cells < sh.cells.len();
-        if checked_pass && self.pending.iter().chain(self.results.keys()).any(|&(s, c)| s == sheet && range.contains(c)) {
+        if checked_pass && self.exprs.keys().chain(self.python.keys()).any(|&(s, c)| s == sheet && range.contains(c)) {
             return None;
         }
         let mut bounds: Option<RangeRef> = None;

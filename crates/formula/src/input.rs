@@ -11,6 +11,7 @@ pub enum FormulaLocale {
     En,
     Es,
     Pl,
+    Ru,
 }
 
 const SPANISH: &[(&str, &str)] = &[
@@ -41,6 +42,7 @@ impl FormulaLocale {
             Self::En => &[],
             Self::Es => SPANISH,
             Self::Pl => pl::FUNCTIONS,
+            Self::Ru => &[("VLOOKUP", "ВПР"), ("TRUE", "ИСТИНА"), ("FALSE", "ЛОЖЬ")],
         }
     }
     /// Localized error values, shown and accepted (Spanish keeps the English spellings).
@@ -140,6 +142,7 @@ impl FormulaLocale {
             Self::En => ("TRUE", "FALSE"),
             Self::Es => ("VERDADERO", "FALSO"),
             Self::Pl => ("PRAWDA", "FAŁSZ"),
+            Self::Ru => ("ИСТИНА", "ЛОЖЬ"),
         }
     }
     pub fn list_separator(self) -> char {
@@ -159,10 +162,28 @@ impl FormulaLocale {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn russian_lookup_keeps_sheet_and_defined_names() {
+    let locale = FormulaLocale::Ru;
+    let known = |name: &str| crate::same_name(name, "ЛОЖЬ");
+    let original = crate::parse("VLOOKUP({1,2},'ВПР 1'!A1:B2,2,FALSE)").unwrap();
+    let shown = print_input(&original, locale, known).unwrap();
+    assert_eq!(shown, r"ВПР({1\2};'ВПР 1'!A1:B2;2;FALSE)");
+    let parsed = parse_input(&shown, locale, known).unwrap();
+    assert_eq!(crate::print(&parsed), crate::print(&original));
+    assert!(matches!(parse_input("ЛОЖЬ", locale, known), Ok(Expr::Name(_))));
+}
+
 /// Parses UI input using the selected function table and separators. Existing names and
 /// LET/LAMBDA bindings take precedence over aliases. File and API syntax uses [`crate::parse`].
 pub fn parse_input(src: &str, locale: FormulaLocale, known_name: impl Fn(&str) -> bool) -> Result<Expr, ParseError> {
-    let mut expr = parser::parse_syntax(src, locale)?;
+    // Russian UI previously used English syntax. Keep pasted canonical formulas working
+    // when the localized grammar rejects them. A valid decimal comma takes precedence.
+    let mut expr = match parser::parse_syntax(src, locale) {
+        Err(local) if locale == FormulaLocale::Ru => parser::parse_syntax(src, FormulaLocale::En).map_err(|_| local)?,
+        result => result?,
+    };
     if locale != FormulaLocale::En {
         normalize(&mut expr, locale, &known_name, &mut Bindings::default(), 0, false)?;
     }

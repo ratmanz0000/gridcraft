@@ -164,9 +164,28 @@ impl SheetApp {
         // frames still see worker completion. `ui` and the desktop app no longer poll it.
         self.poll_printing(ctx);
         #[cfg(not(target_arch = "wasm32"))]
-        updates_ui::tick(self, ctx);
+        if !crate::channel::extreme() {
+            updates_ui::tick(self, ctx);
+        }
         // Files read asynchronously (web file picker, dropped files).
         self.poll_async_opens();
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.session.importing_workbook() && self.dialog.is_none() && matches!(self.session.mode, gridcraft_engine::Mode::Ready) {
+            match self.session.poll_import() {
+                Ok(Some(path)) => {
+                    self.open_path(&path);
+                    self.session.discard_prepared_import();
+                }
+                Ok(None) => ctx.request_repaint_after(std::time::Duration::from_millis(80)),
+                Err(error) => self.alert(error.to_string()),
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        match self.session.poll_open_recalc() {
+            Ok(true) => ctx.request_repaint_after(std::time::Duration::from_millis(80)),
+            Ok(false) => {}
+            Err(error) => self.alert(error.to_string()),
+        }
         self.autosave(ctx);
         self.update_title(ctx);
         self.request_hidden_paint(ctx);
@@ -291,7 +310,9 @@ impl SheetApp {
         // The update flow and the framework dialogs run once per frame, in the root window.
         if ctx.viewport_id() == egui::ViewportId::ROOT {
             #[cfg(not(target_arch = "wasm32"))]
-            updates_ui::show(self, &ctx);
+            if !crate::channel::extreme() {
+                updates_ui::show(self, &ctx);
+            }
             self.run_framework_dialogs(ui);
         }
         self.flush_viewport_commands(&ctx);

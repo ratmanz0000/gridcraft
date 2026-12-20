@@ -185,10 +185,15 @@ fn call_lifted_within(spec: &FnSpec, args: &[Arg], ctx: &mut dyn Ctx, budget: us
         }
     }
     let mut data = Vec::with_capacity(rows * cols);
+    let mut local = crate::LookupCache::default();
     for r in 0..rows {
         for c in 0..cols {
             element_args(spec, args, r, c, &mut cell_args);
-            let out = (spec.imp)(&cell_args, ctx);
+            let out = if spec.name == "VLOOKUP" {
+                crate::lookup::lifted_vlookup(&cell_args, ctx.lookup_cache().unwrap_or(&mut local))
+            } else {
+                (spec.imp)(&cell_args, ctx)
+            };
             data.push(match out {
                 Value::Array(a) => {
                     spent = spent.saturating_add(a.data.len());

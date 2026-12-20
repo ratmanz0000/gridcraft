@@ -26,6 +26,18 @@ impl SheetApp {
     }
 
     pub(super) fn run_command(&mut self, id: &str, params: Json) -> Result<Json, String> {
+        self.dispatch_command(id, params, false, None)
+    }
+
+    pub(crate) fn open_interactive(&mut self, params: Json) -> Result<Json, String> {
+        self.dispatch_command("file.open", params, true, None)
+    }
+
+    pub(super) fn open_inbox(&mut self, name: &str, bytes: std::sync::Arc<Vec<u8>>) -> Result<Json, String> {
+        self.dispatch_command("file.open", json!({"name":name}), true, Some(bytes))
+    }
+
+    fn dispatch_command(&mut self, id: &str, params: Json, interactive_open: bool, inbox: Option<std::sync::Arc<Vec<u8>>>) -> Result<Json, String> {
         let switches_window = id.starts_with("window.")
             || matches!(id, "view.newWindow" | "view.hideWindow" | "view.unhideWindow")
             || (id == "view.switchWindows" && ["window", "doc"].iter().any(|k| params.get(*k).is_some_and(|d| !d.is_null())));
@@ -80,7 +92,13 @@ impl SheetApp {
             }
             params["fitZoomMultiplier"] = json!(f64::from(crate::grid::COMPACT_DISPLAY_SCALE) / f64::from(crate::grid::DISPLAY_SCALE));
         }
-        let r = self.session.run(id, params);
+        let r = if let Some(bytes) = inbox {
+            self.session.open_inbox(params["name"].as_str().unwrap_or("Book.xlsx"), bytes)
+        } else if interactive_open {
+            self.session.open_interactive(params)
+        } else {
+            self.session.run(id, params)
+        };
         if let Some(from) = zoom_from {
             crate::grid::Trace::keep_through_zoom(self, from);
         }

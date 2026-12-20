@@ -2,14 +2,238 @@ use super::editor::popup_dismissed;
 use super::geo::Geo;
 use super::tables::filter_table_range;
 use super::{Arc, Drag, FillTag, RangeRef, Rect, Sense, Sheet, SheetApp, Stroke, Tokens, col_to_letters, json, pos2, vec2};
+use gridcraft_engine::cmd::data::{FilterChoice, filter_search_matches};
+
+type DateKey = (i32, u32, u32);
+enum Entry {
+    Value(usize),
+    Group(DateKey, std::ops::Range<usize>, usize, usize),
+}
+
+/// Indexes refer to the popup's immutable order, including duplicate display labels.
+#[derive(Default)]
+pub(crate) struct FilterList {
+    initial: Vec<bool>,
+    rows: Vec<usize>,
+    visible: Vec<Entry>,
+    expanded: std::collections::BTreeSet<DateKey>,
+    selected: usize,
+    focused: Option<(egui::Id, usize)>,
+    revision: u64,
+}
+
+impl FilterList {
+    fn search(&mut self, checks: &mut [FilterChoice], needle: &str) {
+        self.rows.clear();
+        self.selected = 0;
+        self.focused = None;
+        for (i, (choice, &initial)) in checks.iter_mut().zip(&self.initial).enumerate() {
+            choice.checked = if needle.is_empty() { initial } else { filter_search_matches(&choice.label, needle) };
+            if needle.is_empty() || choice.checked {
+                self.rows.push(i);
+                self.selected += usize::from(choice.checked);
+            }
+        }
+        self.expanded.clear();
+        if needle.is_empty() && checks.iter().any(|c| c.date.is_some()) {
+            self.rows.sort_by_key(|&i| (checks[i].date.is_none(), checks[i].date));
+            self.rebuild_tree(checks);
+        } else {
+            self.visible = self.rows.iter().copied().map(Entry::Value).collect();
+        }
+    }
+
+    fn rebuild_tree(&mut self, checks: &[FilterChoice]) {
+        self.visible.clear();
+        self.focused = None;
+        self.add_level(checks, 0..self.rows.len(), 0);
+        self.refresh_groups(checks);
+    }
+
+    fn refresh_groups(&mut self, checks: &[FilterChoice]) {
+        for entry in &mut self.visible {
+            if let Entry::Group(_, range, _, n) = entry {
+                *n = self.rows[range.clone()].iter().filter(|&&i| checks[i].checked).count();
+            }
+        }
+    }
+
+    fn add_level(&mut self, checks: &[FilterChoice], range: std::ops::Range<usize>, level: u8) {
+        let key = |date: DateKey| match level {
+            0 => (date.0, 0, 0),
+            1 => (date.0, date.1, 0),
+            _ => date,
+        };
+        let mut start = range.start;
+        while start < range.end {
+            let i = self.rows[start];
+            let Some(date) = checks[i].date else {
+                self.visible.push(Entry::Value(i));
+                start += 1;
+                continue;
+            };
+            let group = key(date);
+            let mut end = start + 1;
+            while end < range.end && checks[self.rows[end]].date.map(key) == Some(group) {
+                end += 1;
+            }
+            if level == 2 && end == start + 1 {
+                self.visible.push(Entry::Value(i));
+            } else {
+                let count = self.rows[start..end].iter().map(|&i| checks[i].count).sum();
+                self.visible.push(Entry::Group(group, start..end, count, 0));
+                if self.expanded.contains(&group) {
+                    if level == 2 {
+                        self.visible.extend(self.rows[start..end].iter().copied().map(Entry::Value));
+                    } else {
+                        self.add_level(checks, start..end, level + 1);
+                    }
+                }
+            }
+            start = end;
+        }
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, checks: &mut [FilterChoice], reset_scroll: bool) {
+        let height = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Button));
+        let mut area = egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]);
+        let target = self.focused.take().and_then(|(id, index)| {
+            if !ui.memory(|m| m.has_focus(id)) {
+                return None;
+            }
+            ui.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                    Some(index.saturating_add(1).min(self.visible.len().saturating_sub(1)))
+                } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                    Some(index.saturating_sub(1))
+                } else {
+                    None
+                }
+            })
+        });
+        if reset_scroll {
+            area = area.vertical_scroll_offset(0.0);
+        } else if let Some(index) = target {
+            area = area.vertical_scroll_offset(index.saturating_sub(4) as f32 * (height + ui.spacing().item_spacing.y));
+        }
+        let mut toggle = None;
+        let mut date_changed = false;
+        area.show_rows(ui, height, self.visible.len(), |ui, rows| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            for row in rows {
+                let Some(entry) = self.visible.get(row) else { continue };
+                let count = match entry {
+                    Entry::Value(i) => checks[*i].count,
+                    Entry::Group(_, _, n, _) => *n,
+                };
+                let response = ui
+                    .horizontal(|ui| {
+                        let count = count.to_string();
+                        let width = ui
+                            .painter()
+                            .layout_no_wrap(count.clone(), egui::TextStyle::Small.resolve(ui.style()), Tokens::get(ui.ctx()).text_dim)
+                            .size()
+                            .x;
+                        let available = (ui.available_width() - width - ui.spacing().item_spacing.x).max(1.);
+                        let response = ui
+                            .allocate_ui_with_layout(vec2(available, height), egui::Layout::left_to_right(egui::Align::Center), |ui| match entry {
+                                Entry::Value(i) => {
+                                    let choice = &mut checks[*i];
+                                    if choice.date.is_some() {
+                                        ui.add_space(24.);
+                                    }
+                                    let response = ui.checkbox(&mut choice.checked, choice.label.as_str()).on_hover_text(choice.label.as_str());
+                                    if response.changed() {
+                                        date_changed |= choice.date.is_some();
+                                        self.selected =
+                                            if choice.checked { self.selected.saturating_add(1) } else { self.selected.saturating_sub(1) };
+                                    }
+                                    response
+                                }
+                                Entry::Group(key, range, _, n) => {
+                                    let (year, month, day) = *key;
+                                    let title = if month == 0 {
+                                        year.to_string()
+                                    } else if day == 0 {
+                                        ui.add_space(12.);
+                                        format!("{month:02}.{year}")
+                                    } else {
+                                        ui.add_space(24.);
+                                        format!("{day:02}.{month:02}.{year}")
+                                    };
+                                    let open = self.expanded.contains(key);
+                                    if ui.small_button(if open { "−" } else { "+" }).on_hover_text(&title).clicked() {
+                                        toggle = Some(*key);
+                                    }
+                                    let children = &self.rows[range.clone()];
+                                    let n = *n;
+                                    let mut checked = n == children.len();
+                                    let partial = n > 0 && !checked;
+                                    let response = ui.add(egui::Checkbox::new(&mut checked, title).indeterminate(partial));
+                                    if response.changed() {
+                                        date_changed = true;
+                                        for &i in children {
+                                            checks[i].checked = checked;
+                                        }
+                                        self.selected = self.selected.saturating_sub(n) + if checked { children.len() } else { 0 };
+                                    }
+                                    response
+                                }
+                            })
+                            .inner;
+                        ui.label(egui::RichText::new(count).small().color(Tokens::get(ui.ctx()).text_dim));
+                        response
+                    })
+                    .inner;
+                if target == Some(row) {
+                    response.request_focus();
+                }
+                if response.has_focus() {
+                    self.focused = Some((response.id, row));
+                }
+            }
+        });
+        if date_changed {
+            self.refresh_groups(checks);
+        }
+        if let Some(key) = toggle {
+            if !self.expanded.remove(&key) {
+                self.expanded.insert(key);
+            }
+            self.rebuild_tree(checks);
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+#[test]
+fn date_tree_preserves_checked_identities_and_counts_after_search() {
+    let mut checks = [(2025, 2, 1), (2024, 1, 1), (2024, 1, 2)].map(|date| FilterChoice {
+        label: format!("{}-{}-{}", date.0, date.1, date.2),
+        date: Some(date),
+        count: 2,
+        identity: None,
+        value: None,
+        checked: date.2 == 1,
+    });
+    let mut list = FilterList { initial: checks.iter().map(|c| c.checked).collect(), ..Default::default() };
+    list.search(&mut checks, "");
+    assert!(matches!(list.visible.first(), Some(Entry::Group((2024, 0, 0), _, 4, 1))));
+    list.expanded.extend([(2024, 0, 0), (2024, 1, 0)]);
+    list.rebuild_tree(&checks);
+    assert!(matches!(list.visible.get(2), Some(Entry::Value(1))));
+    list.search(&mut checks, "2025*");
+    assert_eq!(list.rows, vec![0]);
+    list.search(&mut checks, "");
+    assert!(checks[1].checked && !checks[2].checked);
+}
 
 /// Draws the filter-header popup: sort, search/select-all, apply/clear, a lazily installed table autofilter, new-open search focus and dismissal.
 pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_open: bool) {
     let Some((col, row, at)) = app.grid.filter_menu else { return };
     let Some(d) = app.session.active() else { return };
-    let wb = d.wb.clone();
-    let si = wb.active_sheet();
-    let Some(sh) = wb.sheet(si) else { return };
+    let si = d.wb.active_sheet();
+    let Some(sh) = d.wb.sheet(si) else { return };
     let _ = geo;
     // Tables get an autofilter on demand.
     let table_range = filter_table_range(sh, col, row);
@@ -30,7 +254,11 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
             }
         }
     }
-    let wb = app.session.active().map(|d| d.wb.clone()).unwrap_or(wb);
+    let Some(doc) = app.session.active() else { return };
+    let revision = doc.revision;
+    let wb = doc.wb.clone();
+    let Some(sh) = wb.sheet(si) else { return };
+    let mut pending_filter = None;
     // Enter is the menu's OK, as in Excel: taken before the search box (which would only drop its
     // focus) and the value checkboxes (which would toggle) see it. A focused button keeps it as its click.
     let on_button = ui.ctx().memory(|m| m.focused()).is_some_and(|f| app.grid.filter_buttons.contains(&f));
@@ -40,81 +268,119 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
     let response = area.show(ui.ctx(), |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.set_width(230.0);
-            let ascending = ui.button("↑  Sort Ascending");
+            let lang = crate::i18n::current(ui.ctx());
+            let tr = |key: &'static str| lang.tr(key);
+            let ascending = ui.button(lang.tr("↑  Sort Ascending"));
             if ascending.clicked() {
                 let _ = app.run("data.sortAscending", json!({"column": col_to_letters(col)}));
                 close = true;
             }
-            let descending = ui.button("↓  Sort Descending");
+            let descending = ui.button(lang.tr("↓  Sort Descending"));
             if descending.clicked() {
                 let _ = app.run("data.sortDescending", json!({"column": col_to_letters(col)}));
                 close = true;
             }
             ui.separator();
-            ui.label(egui::RichText::new("Filter").strong());
-            let mut checks = app.grid.filter_checks.clone().unwrap_or_else(|| gridcraft_engine::cmd::data::filter_choices(&wb, si, col));
+            ui.label(egui::RichText::new(lang.tr("Filter")).strong());
+            let mut list = std::mem::take(&mut app.grid.filter_list);
+            let fresh = app.grid.filter_checks.is_none();
+            let mut checks = app.grid.filter_checks.take().unwrap_or_else(|| {
+                let choices = gridcraft_engine::cmd::data::filter_choices_localized(&wb, si, col, tr);
+                list.initial = choices.iter().map(|c| c.checked).collect();
+                list.revision = revision;
+                choices
+            });
             // A search narrows the list; Select All and Apply then only cover the matches.
             let mut search = app.grid.filter_search.clone();
-            let field = ui.add(egui::TextEdit::singleline(&mut search).hint_text("Search").desired_width(f32::INFINITY));
+            let field = ui.add(egui::TextEdit::singleline(&mut search).hint_text(lang.tr("Search")).desired_width(f32::INFINITY));
             if !was_open {
                 field.request_focus();
             }
             let needle = search.trim().to_lowercase();
-            let matches = |v: &str| needle.is_empty() || v.to_lowercase().contains(&needle);
-            let all = checks.iter().filter(|c| matches(&c.label)).all(|c| c.checked);
-            let mut all_new = all;
-            let label = if needle.is_empty() { "(Select All)" } else { "(Select All Search Results)" };
-            if ui.checkbox(&mut all_new, label).changed() {
-                for c in checks.iter_mut().filter(|c| matches(&c.label)) {
-                    c.checked = all_new;
+            let changed = fresh || search != app.grid.filter_search;
+            if changed {
+                list.search(&mut checks, &needle);
+                if needle.is_empty() {
+                    app.grid.filter_add = false;
                 }
+                app.grid.filter_search = search;
             }
-            // Full width: shrunk to the longest value, the scroll bar sat mid-menu and the wheel only
-            // worked over the values themselves (#432).
-            egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
-                for c in checks.iter_mut().filter(|c| matches(&c.label)) {
-                    ui.checkbox(&mut c.checked, c.label.as_str());
+            let can_add = !needle.is_empty()
+                && sh
+                    .autofilter
+                    .as_ref()
+                    .is_some_and(|af| af.criteria.iter().any(|(offset, _)| af.range.start.col.checked_add(*offset) == Some(col)));
+            if can_add {
+                ui.checkbox(&mut app.grid.filter_add, crate::i18n::current(ui.ctx()).tr("Add current selection to filter"));
+            }
+            let mut all = list.selected == list.rows.len();
+            let label = if needle.is_empty() { "(Select All)" } else { "(Select All Search Results)" };
+            if ui.checkbox(&mut all, lang.tr(label)).changed() {
+                for &i in &list.rows {
+                    if let Some(choice) = checks.get_mut(i) {
+                        choice.checked = all;
+                    }
                 }
-            });
-            app.grid.filter_checks = Some(checks.clone());
-            app.grid.filter_search.clone_from(&search);
-            let visible_checks: Vec<gridcraft_engine::cmd::data::FilterChoice> = checks
-                .iter()
-                .cloned()
-                .map(|mut c| {
-                    c.checked &= matches(&c.label);
-                    c
-                })
-                .collect();
+                list.selected = if all { list.rows.len() } else { 0 };
+                list.refresh_groups(&checks);
+            }
+            list.show(ui, &mut checks, changed);
             ui.separator();
             ui.horizontal(|ui| {
                 let clear = ui.button(crate::i18n::current(ui.ctx()).tr("Clear Filter"));
                 if clear.clicked() {
-                    let _ = app.run("data.filterBy", json!({"column": col_to_letters(col), "clear": true}));
+                    pending_filter = Some(json!({"column": col_to_letters(col), "clear": true}));
                     close = true;
                 }
                 // Nothing checked would hide every row, so Enter (unlike a click on Apply) does nothing then.
-                let any = visible_checks.iter().any(|c| c.checked);
-                let apply = ui.button("Apply");
+                let apply = ui.button(lang.tr("Apply"));
                 app.grid.filter_buttons = vec![ascending.id, descending.id, clear.id, apply.id];
-                if apply.clicked() || (enter && any) {
-                    let mut merged = gridcraft_engine::cmd::data::filter_choices_selection(&wb, si, col, &visible_checks);
-                    for c in &mut merged {
-                        c.checked &= matches(&c.label);
+                if apply.clicked() || (enter && list.selected > 0) {
+                    let add = can_add && app.grid.filter_add;
+                    // Without other criteria, the popup already contains the whole column.
+                    // Reuse its identities instead of formatting and sorting every row again.
+                    let complete = revision == list.revision
+                        && sh
+                            .autofilter
+                            .as_ref()
+                            .is_some_and(|af| af.criteria.iter().all(|(offset, _)| af.range.start.col.checked_add(*offset) == Some(col)));
+                    if complete {
+                        if add {
+                            for (choice, &initial) in checks.iter_mut().zip(&list.initial) {
+                                choice.checked |= initial;
+                            }
+                        }
+                    } else {
+                        if add {
+                            checks.retain(|c| c.checked);
+                        }
+                        checks = gridcraft_engine::cmd::data::filter_choices_selection_localized(&wb, si, col, &checks, tr);
+                        if !add && !needle.is_empty() {
+                            for c in &mut checks {
+                                c.checked &= filter_search_matches(&c.label, &needle);
+                            }
+                        }
                     }
-                    let active_checks: Vec<_> = merged.iter().map(|c| (c, c.checked)).collect();
-                    let p = gridcraft_engine::cmd::data::filter_choices_params(&col_to_letters(col), &active_checks);
-                    let _ = app.run("data.filterBy", p);
+                    let active_checks: Vec<_> = checks.iter().map(|c| (c, c.checked)).collect();
+                    pending_filter = Some(gridcraft_engine::cmd::data::filter_choices_params(&col_to_letters(col), &active_checks));
                     close = true;
                 }
             });
+            app.grid.filter_checks = Some(checks);
+            app.grid.filter_list = list;
         });
     });
     if close || popup_dismissed(&response.response, was_open) {
         app.grid.filter_checks = None;
+        app.grid.filter_list = Default::default();
         app.grid.filter_search.clear();
+        app.grid.filter_add = false;
         app.grid.filter_buttons.clear();
         app.grid.filter_menu = None;
+    }
+    drop(wb);
+    if let Some(params) = pending_filter {
+        let _ = app.run("data.filterBy", params);
     }
 }
 

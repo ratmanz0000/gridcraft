@@ -88,6 +88,9 @@ pub(crate) fn build_params(d: &Dialog) -> Json {
             };
             v = json!({ "text": d.values.get("text"), "delimiter": delimiter, "at": d.values.get("at") });
         }
+        "textToColumns" if d.fixed_width() => {
+            v = json!({"fixedWidths": d.break_positions(), "destination": d.values.get("destination")});
+        }
         "textToColumns" => {
             let mut delims = Vec::new();
             for (k, c) in [("tab", "\t"), ("semicolon", ";"), ("comma", ","), ("space", " ")] {
@@ -514,7 +517,7 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
     }
     if confirm && let Some(cmd) = d.command {
         let params = build_params(&d);
-        match d.validate_page_setup_target(app).and_then(|()| app.run(cmd, params)) {
+        match d.validate_page_setup_target(app).and_then(|()| if cmd == "file.open" { app.open_interactive(params) } else { app.run(cmd, params) }) {
             Ok(r) => {
                 open = false;
                 if d.name == "solver" {
@@ -636,8 +639,51 @@ fn ok_cancel_row(ui: &mut egui::Ui, confirm: &mut bool, open: &mut bool, enabled
     });
 }
 
+fn column_preview(app: &SheetApp, ui: &mut egui::Ui, d: &Dialog) {
+    use gridcraft_engine::core::{CellRef, MAX_COLS, col_to_letters};
+    let Some(doc) = app.session.active() else { return };
+    let Some(sheet) = doc.wb.active() else { return };
+    let Some(range) = doc.selection.ranges.first() else { return };
+    let params = build_params(d);
+    let dest = params.get("destination").and_then(Json::as_str).and_then(CellRef::parse).unwrap_or(range.start);
+    let split = gridcraft_engine::cmd::data::column_splitter(&params);
+    let rows: Vec<_> =
+        (range.start.row..=range.end.row).take(8).map(|row| split(&sheet.value(CellRef::new(row, range.start.col)).display())).collect();
+    let count = rows.iter().map(Vec::len).max().unwrap_or_default();
+    ui.separator();
+    ui.strong(app.ui.language.tr("Data preview"));
+    // Bound widget creation even for a row containing thousands of delimiters.
+    let columns = count.min(16).min(MAX_COLS.saturating_sub(dest.col) as usize);
+    egui::ScrollArea::both().max_height(144.0).max_width(340.0).show(ui, |ui| {
+        egui::Grid::new("split-preview").striped(true).show(ui, |ui| {
+            for col in 0..columns {
+                ui.strong(col_to_letters(dest.col + col as u32));
+            }
+            ui.end_row();
+            for row in &rows {
+                for col in 0..columns {
+                    let text = row.get(col).map_or("", String::as_str);
+                    ui.add(egui::Label::new(text.chars().take(48).collect::<String>()).truncate()).on_hover_text(text);
+                }
+                ui.end_row();
+            }
+        });
+    });
+    if count > columns {
+        ui.label(app.ui.language.tr("Only the first columns are shown."));
+    }
+}
+
 fn form(app: &SheetApp, ui: &mut egui::Ui, d: &mut Dialog, confirm: &mut bool, open: &mut bool) {
     form_fields(app, ui, d);
+    if d.fixed_width() && d.break_positions().is_none() {
+        ui.colored_label(ui.visuals().error_fg_color, app.ui.language.tr(Dialog::INVALID_BREAKS));
+        ok_cancel_enabled(ui, confirm, open, false);
+        return;
+    }
+    if d.name == "textToColumns" {
+        column_preview(app, ui, d);
+    }
     if d.name == "goToSpecial" && matches!(d.values.get("kind").and_then(Json::as_str), Some("constants" | "formulas")) {
         ui.separator();
         let lang = crate::i18n::current(ui.ctx());
@@ -723,6 +769,15 @@ pub(super) fn form_fields(app: &SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
     let lang = crate::i18n::current(ui.ctx());
     egui::Grid::new("form").num_columns(1).spacing(vec2(8.0, 6.0)).show(ui, |ui| {
         for f in d.fields.clone() {
+            if d.name == "textToColumns" {
+                match &f {
+                    Field::Check { key: "fixedWidth", .. } | Field::Text { key: "destination", .. } => {}
+                    Field::Text { key: "breakPositions", .. } | Field::Note(_) if !d.fixed_width() => continue,
+                    Field::Text { key: "breakPositions", .. } | Field::Note(_) => {}
+                    _ if d.fixed_width() => continue,
+                    _ => {}
+                }
+            }
             match f {
                 Field::Text { key, label } => {
                     ui.vertical(|ui| {
@@ -733,7 +788,16 @@ pub(super) fn form_fields(app: &SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
                             .map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| if v.is_null() { String::new() } else { v.to_string() }))
                             .unwrap_or_default();
                         let multiline = key == "text";
-                        let r = if multiline {
+                        let r = if multiline && matches!(d.name.as_str(), "comment" | "note") {
+                            // Alt+Enter edits the draft. Plain Enter belongs to the OK button (#4545).
+                            let newline = egui::KeyboardShortcut::new(egui::Modifiers::ALT, Key::Enter);
+                            let edit = egui::TextEdit::multiline(&mut s).return_key(newline).desired_rows(4).desired_width(320.0);
+                            let response = ui.add(edit).labelled_by(label.id);
+                            if response.has_focus() {
+                                ui.input_mut(|input| input.consume_key(egui::Modifiers::ALT, Key::Enter));
+                            }
+                            response
+                        } else if multiline {
                             ui.add(egui::TextEdit::multiline(&mut s).desired_rows(4).desired_width(320.0)).labelled_by(label.id)
                         } else {
                             ui.add(egui::TextEdit::singleline(&mut s).desired_width(320.0)).labelled_by(label.id)

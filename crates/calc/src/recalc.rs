@@ -16,7 +16,7 @@ use gridcraft_core::{Array, CellError, CellRef, RangeRef, Value};
 use gridcraft_formula::Expr;
 use gridcraft_model::{CalcMode, Formula, Workbook};
 
-use crate::eval::{Area, Evaluator, Host, NameCache, precedents_with, stack_position};
+use crate::eval::{Area, Evaluator, Host, NameCache, precedents_for_graph, stack_position};
 use crate::spill_index::{SpillIndex, indexing_pays};
 
 /// Changed cells (in one `cells_changed`) from which a sheet's spill areas may be indexed.
@@ -30,6 +30,8 @@ fn index_spills<'a>(batch: usize, on_sheet: usize, areas: impl ExactSizeIterator
 }
 
 mod graph;
+#[cfg(not(target_arch = "wasm32"))]
+mod parallel;
 mod pass_host;
 mod saved_formulas;
 
@@ -63,6 +65,8 @@ pub struct Calc {
     /// charged, given back when the formula is resolved again or removed.
     name_areas: usize,
     name_charges: HashMap<Key, usize>,
+    /// Formulas that may read row visibility through SUBTOTAL or AGGREGATE.
+    visibility_readers: HashSet<Key>,
     /// The workbook's iterative calculation setting the graph was built for: while it is on, a
     /// formula holding a name is dynamic (see `precedents`). [`Calc::cells_changed`] and
     /// [`Calc::resolve_again`] build the graph again first when the workbook's setting differs.
@@ -178,6 +182,7 @@ impl Default for Calc {
             spill_errors: SpillErrors::default(),
             name_areas: 0,
             name_charges: HashMap::default(),
+            visibility_readers: HashSet::default(),
             iterative: false,
             saved_formulas: HashMap::default(),
         }
@@ -287,6 +292,10 @@ impl Calc {
 
     /// Rebuilds the graph from scratch.
     pub fn rebuild(&mut self, wb: &Workbook) {
+        self.rebuild_collecting(wb, |_| {});
+    }
+
+    fn rebuild_collecting(&mut self, wb: &Workbook, mut record: impl FnMut(Key)) {
         self.saved_formulas.retain(|&key, saved| saved.same_formula(wb, key));
         self.graph = Graph::default();
         self.iterative = wb.calc.iterative;
@@ -294,20 +303,23 @@ impl Calc {
         self.spill_errors.clear();
         let mut names = NameCache::default();
         self.name_charges.clear();
+        self.visibility_readers.clear();
         for (si, sheet) in wb.sheets.iter().enumerate() {
             for (c, cell) in sheet.cells.iter() {
                 if cell.value == Value::Error(CellError::Spill) {
                     self.spill_errors.insert((si, c));
                 }
                 if let Some((areas, dynamic)) = self.resolve_charged(&mut names, wb, (si, c), cell.formula.as_deref()) {
-                    self.graph.insert((si, c), Node { areas, dynamic });
+                    self.graph.insert_new((si, c), Node { areas, dynamic });
+                    record((si, c));
                     if cell.value == Value::Error(CellError::Circ) {
                         circ.push((si, c));
                     }
                 } else if cell.py.is_some() {
                     // A Python cell lays out its kept result, so it is calculated like a formula
                     // that reads nothing: its spill is blocked and unblocked like a formula's.
-                    self.graph.insert((si, c), Node { areas: Vec::new(), dynamic: false });
+                    self.graph.insert_new((si, c), Node { areas: Vec::new(), dynamic: false });
+                    record((si, c));
                 }
             }
         }
@@ -342,12 +354,18 @@ impl Calc {
             names.give_back(old);
         }
         let before = names.stored();
-        let resolved = formula.and_then(|f| f.with_expr(|e| precedents_with(wb, k.0, e, names)))?;
+        if !self.visibility_readers.is_empty() {
+            self.visibility_readers.remove(&k);
+        }
+        let (areas, dynamic, visibility) = formula.and_then(|f| f.with_expr(|e| precedents_for_graph(wb, k.0, e, names)))?;
+        if visibility {
+            self.visibility_readers.insert(k);
+        }
         let charge = names.stored().saturating_sub(before);
         if charge > 0 {
             self.name_charges.insert(k, charge);
         }
-        Some(resolved)
+        Some((areas, dynamic))
     }
 
     /// The circular references of a rebuilt workbook (after undo, redo or a rollback, which put
@@ -412,7 +430,14 @@ impl Calc {
     }
 
     fn recalc_all_recording(&mut self, wb: &mut Workbook, retained: Option<&mut HashMap<Key, SavedFormulaReason>>) {
-        self.rebuild(wb);
+        // Keep the store's row-major traversal instead of recovering an unordered
+        // list from the graph and sorting hundreds of thousands of keys on open.
+        let mut all = Vec::new();
+        let started = prof_now();
+        self.rebuild_collecting(wb, |key| all.push(key));
+        if std::env::var_os("GRIDCRAFT_PROFILE").is_some() {
+            eprintln!("  dependency graph {} cells {:.1} ms", all.len(), prof_now() - started);
+        }
         // The layout the sheets hold now decides who keeps cells two arrays both want.
         // (A Python cell that holds a spill counts too, as it does in the incremental pass.)
         let mut areas: HashMap<Key, RangeRef> = HashMap::default();
@@ -437,9 +462,9 @@ impl Calc {
                 sh.spill_ranges.clear();
             }
         }
-        let all: Vec<Key> = self.graph.nodes.keys().copied().collect();
         self.standing = Standing { held: true, keys: held, areas };
         self.run_and_resolve(wb, all, true, retained);
+        wb.opening_recalc = false;
         self.standing = Standing::default();
     }
 
@@ -514,6 +539,19 @@ impl Calc {
         if self.iterative != wb.calc.iterative {
             self.rebuild(wb);
         }
+    }
+
+    /// Filtering changes visibility without moving cells or changing references. Include
+    /// readers on other sheets and dynamic formulas via the normal dependency closure.
+    pub fn filter_changed(&mut self, wb: &mut Workbook) {
+        // Preserve the old full pass for pending manual edits and iterative workbooks.
+        if wb.calc.mode == CalcMode::Manual || wb.calc.iterative || self.iterative {
+            self.recalc_all(wb);
+            return;
+        }
+        let seeds: Vec<_> = self.visibility_readers.iter().copied().collect();
+        let dirty = self.dirty_closure(wb, &seeds, &[]);
+        self.run_and_resolve(wb, dirty, false, None);
     }
 
     /// Updates the graph for cells whose content changed and recalculates what depends on them.
@@ -753,17 +791,20 @@ impl Calc {
                 }
             }
             // Row-major order is a good topological guess; on-demand evaluation fixes the rest.
-            dirty.sort_by_key(|(s, c)| (*s, c.row, c.col));
+            if !dirty.is_sorted_by_key(|(s, c)| (*s, c.row, c.col)) {
+                dirty.sort_unstable_by_key(|(s, c)| (*s, c.row, c.col));
+            }
             let mut exprs: HashMap<Key, std::sync::Arc<Expr>> = HashMap::with_capacity_and_hasher(dirty.len(), Default::default());
+            let mut python = HashMap::default();
             for k in &dirty {
-                if let Some(e) = wb.sheet(k.0).and_then(|s| s.cell(k.1)).and_then(|c| c.formula.as_ref()).and_then(|f| f.expr_arc()) {
+                let Some(cell) = wb.sheet(k.0).and_then(|s| s.cell(k.1)) else { continue };
+                if let Some(e) = cell.formula.as_ref().and_then(|f| f.expr_arc()) {
                     exprs.insert(*k, e);
                 }
+                if let Some(result) = cell.py.as_ref().and_then(|p| p.result_value()) {
+                    python.insert(*k, result);
+                }
             }
-            let python: HashMap<Key, Value> = dirty
-                .iter()
-                .filter_map(|k| wb.sheet(k.0).and_then(|s| s.cell(k.1)).and_then(|c| c.py.as_ref()).and_then(|p| p.result_value()).map(|v| (*k, v)))
-                .collect();
             let now = self.now();
             let mut rng = self.rng;
             let tp = prof_now();
@@ -775,9 +816,7 @@ impl Calc {
                 }
                 host.standing = Some(&self.standing);
                 host.iterate = wb.calc.iterative;
-                for k in &dirty {
-                    host.calculate(*k);
-                }
+                host.calculate_order(&dirty);
                 if host.iterate && !host.members.is_empty() {
                     let passes = host.iterate_loops(&dirty, wb.calc.max_iterations, wb.calc.max_change);
                     if std::env::var_os("GRIDCRAFT_PROFILE").is_some() {
@@ -786,6 +825,7 @@ impl Calc {
                 }
                 (host.results, host.spills, host.cycles)
             };
+            drop(exprs);
             self.rng = rng;
             if std::env::var_os("GRIDCRAFT_PROFILE").is_some() {
                 eprintln!("  eval {} formulas {:.1} ms", results.len(), prof_now() - tp);
@@ -848,6 +888,10 @@ impl Calc {
                     cell.value = value;
                 }
             }
+        }
+        // Scalar-only opens have neither new arrays nor old spill areas to clear.
+        if spills.is_empty() && dirty.len() > wb.sheets.len() && wb.sheets.iter().all(|sh| sh.spill_ranges.is_empty()) {
+            return spill_changes;
         }
         for key in dirty {
             let new = spills.get(key);
@@ -1092,6 +1136,75 @@ pub(crate) mod tests {
         // Not a paste, or nothing to index: never.
         assert!(!index_spills(16, 16, small.iter()));
         assert!(!index_spills(5_000, 5_000, [].iter()));
+    }
+
+    #[test]
+    fn repeated_range_shares_formula_results_only_until_the_next_pass() {
+        use crate::eval::{Area, Evaluator};
+        let mut wb = Workbook::new();
+        let first = CellRef::new(0, 0);
+        let second = CellRef::new(0, 1);
+        let area = Area { sheet: 0, range: RangeRef::new(second, CellRef::new(1099, 1)) };
+        let formula = Formula::new("=A1*2");
+        let exprs = [((0, second), formula.expr_arc().unwrap())].into_iter().collect();
+        wb.sheet_mut(0).unwrap().set_cell(second, Cell::formula(formula));
+        for number in [3., 5.] {
+            wb.sheet_mut(0).unwrap().set_cell(first, Cell::value(Value::Number(number)));
+            let mut rng = 1;
+            let mut host = PassHost::new(&wb, &exprs, &mut rng, 0.);
+            let mut cells_after_second = 0;
+            for pass in 1..=4 {
+                let block = Evaluator::new(&mut host, 0, CellRef::new(pass, 2)).area_value(&area);
+                assert!(matches!(block, Value::Array(a) if a.data.first() == Some(&Value::Number(number * 2.))));
+                if pass == 2 {
+                    cells_after_second = host.materialized_range_cells;
+                } else if pass > 2 {
+                    assert_eq!(host.materialized_range_cells, cells_after_second);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_block_cannot_hide_a_spill_from_a_later_anchor() {
+        use crate::eval::{Area, Evaluator};
+        let mut wb = Workbook::new();
+        let anchor = CellRef::new(0, 0);
+        let area = Area { sheet: 0, range: RangeRef::new(CellRef::new(1, 0), CellRef::new(1100, 0)) };
+        let formula = Formula::new("=SEQUENCE(2)");
+        let exprs = [((0, anchor), formula.expr_arc().unwrap())].into_iter().collect();
+        wb.sheet_mut(0).unwrap().set_cell(anchor, Cell::formula(formula));
+        let mut rng = 1;
+        let mut host = PassHost::new(&wb, &exprs, &mut rng, 0.);
+        for pass in 1..=3 {
+            let block = Evaluator::new(&mut host, 0, CellRef::new(pass, 1)).area_value(&area);
+            assert!(matches!(block, Value::Array(a) if a.data.first() == Some(&Value::Empty)));
+        }
+        host.calculate((0, anchor));
+        let block = Evaluator::new(&mut host, 0, CellRef::new(4, 1)).area_value(&area);
+        assert!(matches!(block, Value::Array(a) if a.data.first() == Some(&Value::Number(2.))));
+    }
+
+    #[test]
+    fn independent_vlookups_materialize_a_constant_area_once_per_pass() {
+        use crate::eval::{Ev, Evaluator};
+        let mut wb = Workbook::new();
+        let sh = wb.sheet_mut(0).unwrap();
+        let at = |s: &str| CellRef::parse(s).unwrap();
+        for (addr, n) in [("A1024", 12.), ("B1024", 42.), ("C1024", 55.)] {
+            sh.set_cell(at(addr), Cell::value(Value::Number(n)));
+        }
+        let exprs = HashMap::default();
+        let mut rng = 1_u64;
+        let mut host = PassHost::new(&wb, &exprs, &mut rng, 0.);
+        let mut first_read = None;
+        for (cell, col, expected) in [("E1", 2, 42.), ("E2", 3, 55.), ("E3", 2, 42.)] {
+            let expr = gridcraft_formula::parse(&format!("VLOOKUP(12,A1:C1024,{col},FALSE)")).unwrap();
+            let mut ev = Evaluator::new(&mut host, 0, at(cell));
+            assert!(matches!(ev.eval(&expr), Ev::V(Value::Number(n)) if n == expected));
+            assert!(host.materialized_range_cells > 0);
+            assert_eq!(host.materialized_range_cells, *first_read.get_or_insert(host.materialized_range_cells));
+        }
     }
 
     #[test]

@@ -62,6 +62,23 @@ fn full_recalc_differences(t: &T) -> Vec<String> {
 }
 
 #[test]
+fn shared_lookup_table_tracks_key_result_and_spill_changes() {
+    let mut t = T::new();
+    for (at, input) in [("A1", "7"), ("A2", "7"), ("B1", "13"), ("B2", "23"), ("C1", "31"), ("C2", "41")] {
+        t.set(at, input);
+    }
+    t.set("E1", "=VLOOKUP(7,$A$1:$C$1024,2,FALSE)");
+    t.set("F1", "=VLOOKUP(7,$A$1:$C$1024,3,FALSE)");
+    t.set("G1", "=VLOOKUP({7;7;7},$A$1:$C$1024,2,FALSE)");
+    t.calc.recalc_all(&mut t.wb);
+    for (cell, input, result, other) in [("B1", "15", 15., 31.), ("A1", "9", 23., 41.), ("B2", "99", 99., 41.), ("A1", "7", 15., 31.)] {
+        t.set(cell, input);
+        assert_eq!([t.num("E1"), t.num("F1"), t.num("G3")], [result, other, result]);
+        assert!(full_recalc_differences(&t).is_empty());
+    }
+}
+
+#[test]
 fn spill_range_operator() {
     let mut t = T::new();
     t.set("A1", "3");
@@ -1805,6 +1822,24 @@ fn aggregate_without_data_argument_is_an_error() {
     assert_eq!(t.num("D3"), 3.0);
     assert_eq!(t.num("D4"), 0.0);
     assert_eq!(t.num("D5"), 6.0);
+}
+
+#[test]
+fn full_pass_preserves_forward_references_and_replaces_spills() {
+    let mut t = T::new();
+    let sh = t.wb.sheet_mut(0).unwrap();
+    for (addr, formula) in [("A1", "=C1+C1"), ("B1", "=SUM(C1:C2)"), ("C1", "=C2*2"), ("E1", "=SEQUENCE(C2)")] {
+        sh.cells.set(c(addr), Cell::formula(Formula::new(formula)));
+    }
+    sh.cells.set(c("C2"), Cell::value(Value::Number(3.)));
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!([t.num("A1"), t.num("B1"), t.num("E3")], [12., 9., 3.]);
+    t.set("C2", "2");
+    assert_eq!([t.num("A1"), t.num("B1")], [8., 6.]);
+    assert_eq!(t.get("E3"), Value::Empty);
+    t.set("E1", "=A1");
+    assert_eq!(t.get("E2"), Value::Empty);
+    assert!(full_recalc_differences(&t).is_empty());
 }
 
 #[test]

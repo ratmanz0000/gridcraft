@@ -32,13 +32,21 @@ impl SheetApp {
     /// A nightly channel has no update feed of its own: the Launcher installs and replaces it.
     pub fn start_update_check(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
-        if crate::channel::stable_services_allowed() {
+        if crate::channel::stable_services_allowed() && !crate::channel::extreme() {
             updates_ui::start(self, false);
         }
     }
 
     /// Help ▸ Check for Updates…: look now, and say so when GridCraft is up to date or the check fails.
     pub fn check_for_updates(&mut self) {
+        if crate::channel::extreme() {
+            if let Some(open) = &self.services.open_url {
+                open(crate::channel::EXTREME_RELEASES);
+            } else {
+                self.message = Some((crate::channel::name().into(), crate::channel::EXTREME_RELEASES.into()));
+            }
+            return;
+        }
         // Never from the nightly channel: a check would download into, and record in, the stable
         // app's folders, and an install would replace a Launcher-managed copy.
         if !crate::channel::stable_services_allowed() {
@@ -58,6 +66,8 @@ impl SheetApp {
     /// process ends there, since the app is then never dropped.
     pub fn start_pending_update(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
-        updates_ui::start_pending_update(self);
+        if !crate::channel::extreme() {
+            updates_ui::start_pending_update(self);
+        }
     }
 }

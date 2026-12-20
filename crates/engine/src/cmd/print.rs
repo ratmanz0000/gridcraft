@@ -85,7 +85,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export as PDF",
             ["File", "Export"],
             None,
-            "{path?, sheets?: active|all, range?: \"A1:F40\" or several areas \"A1:B5,D1:E5\", one run of pages each (active sheet), fitToPage?: bool} → {pages, bytes, path} or {pages, bytes, base64} when no path. Honours each sheet's Page Setup.",
+            "{path?, sheets?: active|all, range?: \"A1:F40\" or several areas \"A1:B5,D1:E5\", one run of pages each (active sheet), fitToPage?: bool, fitAxis?: sheet|columns|rows, marginsMm?: [left,right,top,bottom,header,footer], centerH?, centerV?, hfHeightMm?: [header,footer] (0 = auto)} → {pages, bytes, path} or {pages, bytes, base64} when no path. Honours each sheet's Page Setup.",
             has_doc,
             export_pdf
         ),
@@ -94,7 +94,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Print…",
             ["File"],
             Some("Cmd+P"),
-            "{path?, sheets?: active|all, range?, fitToPage?: bool} → {pages, bytes, base64} — the PDF the UI hands to the system print dialog",
+            "{path?, sheets?: active|all, range?, fitToPage?: bool, fitAxis?: sheet|columns|rows, marginsMm?: [left,right,top,bottom,header,footer], centerH?, centerV?, hfHeightMm?: [header,footer] (0 = auto)} → {pages, bytes, base64} — the PDF the UI hands to the system print dialog",
             has_doc,
             print
         ),
@@ -103,7 +103,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Print Preview",
             ["File"],
             None,
-            "{page? (1-based), sheets?: active|all, range?, fitToPage?} → {pages, pageList: [{page, sheet, range, rows, columns, scale, paper, orientation, pageOrder, width, height}]} in print order",
+            "{page? (1-based), sheets?: active|all, range?, fitToPage?, fitAxis?: sheet|columns|rows, marginsMm?: [left,right,top,bottom,header,footer], centerH?, centerV?, hfHeightMm?: [header,footer] (0 = auto)} → {pages, pageList: [{page, sheet, range, rows, columns, scale, paper, orientation, pageOrder, width, height, marginsPt, centerH, centerV, contentWidthPt, contentHeightPt}]} in print order",
             has_doc,
             print_preview
         ),
@@ -156,13 +156,13 @@ fn render_pdf_with_image_budget(wb: &Workbook, layouts: &[SheetLayout], file: &s
         // Draft leaves the gridlines out of the print; the sheet's own option stays as it is.
         let gridlines = lay.settings.gridlines && !lay.settings.draft;
         let (aw, ah) = lay.avail();
-        for (pi, (ri, ci)) in lay.pages.iter().enumerate() {
+        for (ri, ci) in &lay.pages {
             page_no += 1;
             let (Some(rband), Some(cband)) = (lay.row_bands.get(*ri).copied(), lay.col_bands.get(*ci).copied()) else { continue };
             let rsegs = segments(lay.title_rows, rband);
             let csegs = segments(lay.title_cols, cband);
-            let content_w = (lay.heading_w + csegs.iter().map(|s| seg_size(sh, *s, false)).sum::<f32>()) * k;
-            let content_h = (lay.heading_h + rsegs.iter().map(|s| seg_size(sh, *s, true)).sum::<f32>()) * k;
+            let content_w = lay.content_pt(sh, &csegs, false);
+            let content_h = lay.content_pt(sh, &rsegs, true);
             let ox = lay.margins[0] + if lay.settings.center_h { ((aw - content_w) / 2.0).max(0.0) } else { 0.0 };
             let oy = lay.margins[2] + if lay.settings.center_v { ((ah - content_h) / 2.0).max(0.0) } else { 0.0 };
             let page_index = doc.page_count();
@@ -215,7 +215,7 @@ fn render_pdf_with_image_budget(wb: &Workbook, layouts: &[SheetLayout], file: &s
                 date: date.clone(),
                 time: time.clone(),
             };
-            draw_header_footer(pg, lay, lay.settings.hf_page(pi == 0, page_no), &cx);
+            draw_header_footer(pg, lay, lay.settings.hf_page(page_no == 1, page_no), &cx);
         }
     }
     for link in pending_links {
@@ -274,14 +274,17 @@ fn print_preview(s: &mut Session, p: &Json) -> Result<Json> {
     let mut list = Vec::new();
     let mut n = 0usize;
     for lay in &lays {
-        let name = d.wb.sheet(lay.sheet).map(|s| s.name.clone()).unwrap_or_default();
+        let Some(sh) = d.wb.sheet(lay.sheet) else { continue };
+        // Measure each band once even when many pages share the same rows or columns.
+        let widths: Vec<_> = lay.col_bands.iter().map(|&b| lay.content_pt(sh, &segments(lay.title_cols, b), false)).collect();
+        let heights: Vec<_> = lay.row_bands.iter().map(|&b| lay.content_pt(sh, &segments(lay.title_rows, b), true)).collect();
         for (ri, ci) in &lay.pages {
             n += 1;
             let (Some(rb), Some(cb)) = (lay.row_bands.get(*ri), lay.col_bands.get(*ci)) else { continue };
             let r = RangeRef::new(CellRef::new(rb.0, cb.0), CellRef::new(rb.1, cb.1));
             list.push(json!({
                 "page": n,
-                "sheet": name,
+                "sheet": sh.name,
                 "range": r.a1(),
                 "rows": format!("{}:{}", rb.0 + 1, rb.1 + 1),
                 "columns": format!("{}:{}", gridcraft_core::col_to_letters(cb.0), gridcraft_core::col_to_letters(cb.1)),
@@ -290,6 +293,11 @@ fn print_preview(s: &mut Session, p: &Json) -> Result<Json> {
                 "orientation": if lay.settings.orientation == Orientation::Landscape { "landscape" } else { "portrait" },
                 "pageOrder": lay.settings.page_order.id(),
                 "width": lay.page_w,
+                "marginsPt": lay.margins,
+                "centerH": lay.settings.center_h,
+                "centerV": lay.settings.center_v,
+                "contentWidthPt": widths.get(*ci),
+                "contentHeightPt": heights.get(*ri),
                 "height": lay.page_h,
             }));
         }

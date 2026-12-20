@@ -281,7 +281,32 @@ pub(super) fn menu_items(app: &mut SheetApp, ui: &mut Ui, items: &[(&str, &str, 
             continue;
         }
         let lang = app.ui.language;
-        let response = ui.add(egui::Button::new(lang.tr(label)).frame_when_inactive(false).min_size(vec2(220.0, 22.0)));
+        use crate::icons::Icon;
+        let icon = match *id {
+            "data.sortAscending" => Some(Icon::SortAsc),
+            "data.sortDescending" => Some(Icon::SortDesc),
+            "dialog:sort" => Some(Icon::SortFilter),
+            "data.filter" => Some(Icon::Filter),
+            "data.clearFilter" => Some(Icon::Eraser),
+            "data.reapply" => Some(Icon::Redo),
+            _ => None,
+        };
+        let response = if let Some(icon) = icon {
+            // Reserve space inside the button so its icon shares the click target and keyboard focus.
+            let color = Tokens::get(ui.ctx()).text;
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let side = ui.spacing().icon_width.max(font.size);
+            let mut job = egui::text::LayoutJob::simple_singleline(lang.tr(label).to_owned(), font, color);
+            if let Some(section) = job.sections.first_mut() {
+                section.leading_space = side + ui.spacing().item_spacing.x;
+            }
+            let response = ui.add(egui::Button::new(job).frame_when_inactive(false).min_size(vec2(220.0, (side + 6.0).max(22.0))));
+            let center = pos2(response.rect.left() + ui.spacing().button_padding.x + side * 0.5, response.rect.center().y);
+            crate::icons::paint(ui.painter(), Rect::from_center_size(center, vec2(side, side)), icon, color);
+            response
+        } else {
+            ui.add(egui::Button::new(lang.tr(label)).frame_when_inactive(false).min_size(vec2(220.0, 22.0)))
+        };
         if let Some(sequence) = keytip_table::item_letter(app.keytips.prefix().unwrap_or_default(), id) {
             keytip(app, ui, sequence, pos2(response.rect.right() - 10.0, response.rect.center().y));
         }

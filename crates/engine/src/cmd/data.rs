@@ -21,10 +21,12 @@ mod filter;
 mod grouping;
 mod sort;
 mod tools;
+pub use tools::column_splitter;
 mod validation;
 
 pub use filter::{
-    FilterChoice, filter_by_cell_params, filter_choices, filter_choices_params, filter_choices_selection, filter_selection, filter_values,
+    FilterChoice, filter_by_cell_params, filter_choices, filter_choices_localized, filter_choices_params, filter_choices_selection,
+    filter_choices_selection_localized, filter_search_matches, filter_selection, filter_values,
 };
 pub(crate) use filter::{apply_filter, grow_autofilter, migrate_loaded_autofilters, slicer_identity_token, slicer_tile_text};
 use filter::{clear_filter, filter_by, reapply, toggle_filter};

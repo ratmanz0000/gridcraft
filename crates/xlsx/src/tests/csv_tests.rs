@@ -9,6 +9,30 @@ fn v(wb: &Workbook, r: u32, c: u32) -> Value {
 }
 
 #[test]
+fn no_break_padding_preserves_numeric_text() {
+    for delimiter in [b',', b';', b'\t'] {
+        let opts = CsvOptions { delimiter, ..Default::default() };
+        let src = " 42 ,\u{a0}42\u{a0},\"\u{202f}42\u{202f}\"".replace(',', &char::from(delimiter).to_string());
+        let wb = read_csv(src.as_bytes(), &opts).unwrap();
+        assert_eq!(v(&wb, 0, 0), Value::Number(42.0));
+        assert_eq!(v(&wb, 0, 1), Value::text("\u{a0}42\u{a0}"));
+        assert_eq!(v(&wb, 0, 2), Value::text("\u{202f}42\u{202f}"));
+    }
+}
+
+#[test]
+fn literal_bom_in_first_field_is_quoted_once() {
+    let wb = read_csv(b"first", &CsvOptions::default()).unwrap();
+    for delimiter in [b',', b';', b'\t'] {
+        for field in ["\u{feff}FIRST", "\u{feff}with,\t;delimiters"] {
+            let bytes = write_csv(&wb.sheets[0], delimiter, |_| field.into()).unwrap();
+            assert_eq!(v(&read_csv(&bytes, &CsvOptions::default()).unwrap(), 0, 0), Value::text(field));
+            assert!(write_csv_limited(&wb.sheets[0], delimiter, bytes.len() - 1, |_| field.into()).is_err());
+        }
+    }
+}
+
+#[test]
 fn quoting_and_newlines() {
     let src = "a,\"b,c\",\"say \"\"hi\"\"\"\r\n\"multi\nline\",,3\n\nlast";
     let wb = read_csv(src.as_bytes(), &CsvOptions::default()).unwrap();

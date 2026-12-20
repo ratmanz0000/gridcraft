@@ -494,7 +494,19 @@ pub fn status_bar(app: &mut SheetApp, ui: &mut Ui) {
                     text(ui, egui::RichText::new(app.ui.language.tr(label)).font(theme::ui_font(12.5)).color(t.text_dim));
                 }
                 crate::macro_ui::status(app, ui);
+                #[cfg(not(target_arch = "wasm32"))]
+                if app.session.importing_workbook() {
+                    ui.spinner();
+                    ui.label(app.ui.language.tr("Opening workbook…"));
+                }
                 if let Some(d) = app.session.active() {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if d.wb.opening_recalc && app.session.open_recalc_failed(d) {
+                        ui.label(app.ui.language.tr("Recalculation failed. Save to retry."));
+                    } else if d.wb.opening_recalc {
+                        ui.spinner();
+                        ui.label(app.ui.language.tr("Recalculating saved values…"));
+                    }
                     if d.wb.vba_project.is_some() {
                         ui.add_space(12.0);
                         text(ui, egui::RichText::new("Macros preserved (not executed)").font(theme::ui_font(12.5)).color(t.danger));

@@ -75,7 +75,7 @@ fn mirror_shape(shape: &mut egui::Shape, axis: f32) {
 /// exclude overflowing lines while retaining the visible fitting lines.
 /// A single line keeps the full clip even when its logical line box (or
 /// its descenders) cross the cell bottom.
-fn wrapped_text_clip(p: &Painter, rect: Rect, galley: &egui::Galley, y: f32, valign: VAlign) -> Rect {
+fn wrapped_text_clip(p: &Painter, rect: Rect, galley: &egui::Galley, y: f32, line_bottom: Option<f32>, valign: VAlign) -> Rect {
     let mut clip = rect.intersect(p.clip_rect());
     if valign != VAlign::Top {
         return clip;
@@ -85,7 +85,8 @@ fn wrapped_text_clip(p: &Painter, rect: Rect, galley: &egui::Galley, y: f32, val
         return clip;
     };
 
-    if y + last_row.rect().bottom() <= rect.bottom() + 0.01 {
+    let fits = |row: &egui::epaint::text::PlacedRow| y + line_bottom.map_or(row.rect().bottom(), |b| row.rect().top() + b) <= rect.bottom() + 0.01;
+    if fits(last_row) {
         return clip;
     }
 
@@ -95,7 +96,7 @@ fn wrapped_text_clip(p: &Painter, rect: Rect, galley: &egui::Galley, y: f32, val
         return clip;
     }
 
-    let last_full_bottom = galley.rows.iter().map(|row| y + row.rect().bottom()).rfind(|bottom| *bottom <= rect.bottom() + 0.01);
+    let last_full_bottom = galley.rows.iter().rfind(|row| fits(row)).map(|row| y + row.rect().bottom());
 
     clip.max.y = last_full_bottom.map(|bottom| clip.bottom().min(bottom)).unwrap_or(clip.top()).max(clip.top());
 
@@ -480,8 +481,9 @@ fn paint_cell(q: &mut QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<
             _ => text_left + pad + indent - galley.rect.left(),
         };
         let (text_top, text_bottom) = galley_baseline_bounds(&galley);
-        let y = wrapped_cell_text_y(st.align.v, *rect, text_bottom - text_top, z) - text_top;
-        let text_clip = wrapped_text_clip(p, *rect, &galley, y, st.align.v);
+        let gdi = super::baseline::gdi_text_y(p.ctx(), &font, &galley, st.align.v, *rect, z);
+        let y = gdi.map_or_else(|| wrapped_cell_text_y(st.align.v, *rect, text_bottom - text_top, z) - text_top, |(y, _)| y);
+        let text_clip = wrapped_text_clip(p, *rect, &galley, y, gdi.map(|(_, b)| b), st.align.v);
         let cp = p.with_clip_rect(text_clip);
         q.label_hit.paint(c, &cp, || paint_cell_galley(&cp, pos2(x, y), galley, color, bold_dx(size)));
         return;
@@ -589,7 +591,8 @@ fn paint_cell(q: &mut QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<
     };
     let (text_top, text_bottom) = galley_baseline_bounds(&galley);
     let text_height = text_bottom - text_top;
-    let y = cell_text_y(st.align.v, *rect, text_height, z) - text_top;
+    let y = super::baseline::gdi_text_y(p.ctx(), &font, &galley, st.align.v, *rect, z)
+        .map_or_else(|| cell_text_y(st.align.v, *rect, text_height, z) - text_top, |(y, _)| y);
     let cp = p.with_clip_rect(clip.intersect(p.clip_rect()));
     if rotated {
         let angle = -(st.align.rotation as f32).to_radians();

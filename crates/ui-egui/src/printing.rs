@@ -1,14 +1,76 @@
-//! The print page's printer controls (craft-print's `PrintPanel` over its `State`) and their
+//! The print page’s responsive controls over craft-print’s `State` and their
 //! localized feedback. The panel's own words come from the framework host.
 pub use craft_print::ui::{Destination, Discover, Duplex, Feedback, Printer, Settings, State, Submit};
 
 /// Draws the shared print controls and the feedback of the last discovery or job.
 ///
-/// `State::run` also polls the workers, on top of [`crate::SheetApp::poll_printing`] in `logic`.
-/// That poll is idempotent (it only drains worker messages into the same state), and the
-/// logic-side poll is what lets a hidden window and a logic-only frame see completion, so it stays.
+/// Keep long printer names and translated labels inside the settings column.
 pub fn show(state: &mut State, ui: &mut egui::Ui, discover: &Discover, translate: impl Fn(&str) -> String) {
-    ui.push_id("gridcraft_print_settings", |ui| state.run(ui, discover));
+    if state.printers.is_empty() && state.message.is_none() && !state.discovering() {
+        state.refresh(discover);
+    }
+    state.poll(ui.ctx());
+    let names = craft_print::ui::shown_names(&state.printers);
+    let current = state.printers.iter().position(|p| p.name == printer_name(&state.settings));
+    let selected = current.and_then(|i| names.get(i)).cloned().unwrap_or_else(|| translate("Printer"));
+    ui.add_enabled_ui(!state.busy(), |ui| {
+        ui.horizontal(|ui| {
+            ui.strong(translate("Printer"));
+            if ui.add_enabled(!state.discovering(), egui::Button::new(translate("Refresh"))).clicked() {
+                state.refresh(discover);
+            }
+        });
+        let width = ui.available_width();
+        egui::ComboBox::from_id_salt("printer_queue")
+            .width(width)
+            .truncate()
+            .selected_text(&selected)
+            .show_ui(ui, |ui| {
+                ui.set_max_width(width);
+                for (p, label) in state.printers.iter().zip(names) {
+                    if ui.add(egui::Button::selectable(p.name == printer_name(&state.settings), label).truncate()).on_hover_text(&p.name).clicked() {
+                        state.settings.destination = Destination::Printer(p.name.clone());
+                    }
+                }
+            })
+            .response
+            .on_hover_text(selected)
+            .accessible_name(translate("Printer"));
+        let note = state.printers.iter().find(|p| p.name == printer_name(&state.settings)).and_then(|p| p.own_dialog.as_ref());
+        ui.add_enabled_ui(note.is_none(), |ui| {
+            let settings = &mut state.settings;
+            ui.horizontal(|ui| {
+                ui.label(translate("Copies"));
+                ui.add(egui::DragValue::new(&mut settings.copies).range(1..=999)).accessible_name(translate("Copies"));
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut settings.collate, translate("Collate"));
+                ui.checkbox(&mut settings.grayscale, translate("Grayscale"));
+            });
+            let options = [
+                (None, "Printer default"),
+                (Some(Duplex::Off), "Single-sided"),
+                (Some(Duplex::LongEdge), "Long edge"),
+                (Some(Duplex::ShortEdge), "Short edge"),
+            ];
+            let label = options.iter().find(|(value, _)| *value == settings.duplex).map_or("Printer default", |(_, label)| *label);
+            ui.label(translate("Two-sided"));
+            egui::ComboBox::from_id_salt("printer_duplex")
+                .width(width)
+                .truncate()
+                .selected_text(translate(label))
+                .show_ui(ui, |ui| {
+                    for (value, label) in options {
+                        ui.selectable_value(&mut settings.duplex, value, translate(label));
+                    }
+                })
+                .response
+                .accessible_name(translate("Two-sided"));
+        });
+        if let Some(note) = note {
+            ui.label(note);
+        }
+    });
     if let Some(message) = &state.message {
         ui.label(feedback(message, crate::i18n::current(ui.ctx()), translate));
     }

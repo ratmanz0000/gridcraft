@@ -4,6 +4,8 @@
 //! Reference-only behaviour (INDEX returning a reference, OFFSET, ROW…) belongs to the host.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 
 use gridcraft_core::{Array, CellError, Value, col_to_letters, compare};
 
@@ -75,20 +77,24 @@ fn find_exact(x: &Value, hay: &[Value], wild: bool, reverse: bool) -> Option<usi
 /// finds "STRING" and `LOOKUP("DOUBLE", {"DOUBLE","BLANK","STRING","REF","AREA (rows)"}, …)`
 /// finds "DOUBLE". Work is linear in the vector length at worst.
 fn bsearch_last(x: &Value, hay: &[Value], desc: bool) -> Option<usize> {
-    let mut hi = hay.len().checked_sub(1)?;
+    bsearch_by(x, hay.len(), desc, |i| hay.get(i))
+}
+
+fn bsearch_by<'a>(x: &Value, len: usize, desc: bool, get: impl Fn(usize) -> Option<&'a Value>) -> Option<usize> {
+    let mut hi = len.checked_sub(1)?;
     let mut lo = 0usize;
     let mut best = None;
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
-        let Some(j) = (lo..=mid).rev().find(|&j| hay.get(j).is_some_and(|v| same_type(x, v))) else {
+        let Some(j) = (lo..=mid).rev().find(|&j| get(j).is_some_and(|v| same_type(x, v))) else {
             lo = mid + 1;
             continue;
         };
-        let v = hay.get(j)?;
+        let v = get(j)?;
         let o = lookup_order(v, x);
         if o == Ordering::Equal {
             let mut k = j;
-            while hay.get(k + 1).is_some_and(|w| same_type(x, w) && lookup_order(w, x) == Ordering::Equal) {
+            while get(k + 1).is_some_and(|w| same_type(x, w) && lookup_order(w, x) == Ordering::Equal) {
                 k += 1;
             }
             return Some(k);
@@ -148,7 +154,120 @@ fn row(a: &Array, r: usize) -> Vec<Value> {
 // ---------------------------------------------------------------------------------------------
 // VLOOKUP / HLOOKUP / LOOKUP / MATCH
 
-fn vh_lookup(args: &[Arg], vertical: bool) -> R<Value> {
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum ExactKey {
+    Number(u64),
+    Bool(bool),
+    Text(String),
+}
+
+impl ExactKey {
+    fn of(value: &Value) -> Option<Self> {
+        match value {
+            Value::Number(n) if !n.is_nan() => Some(Self::Number(if *n == 0.0 { 0 } else { n.to_bits() })),
+            Value::Bool(b) => Some(Self::Bool(*b)),
+            // compare_text's final tie-breaker uses per-character lowercase, including for sigma.
+            Value::Text(t) => Some(Self::Text(t.chars().flat_map(char::to_lowercase).collect())),
+            _ => None,
+        }
+    }
+}
+
+/// Share a single memory budget across immutable tables in a calculation pass.
+#[derive(Debug, Default)]
+pub struct LookupCache {
+    tables: Vec<TableIndex>,
+    keys: usize,
+    bytes: usize,
+}
+
+/// A weak reference prevents address reuse without keeping the table's cells alive.
+#[derive(Debug, Default)]
+struct TableIndex {
+    table: Weak<Array>,
+    first: HashMap<ExactKey, usize>,
+    scanned: usize,
+    bytes: usize,
+}
+
+impl LookupCache {
+    fn exact(&mut self, table: &Arc<Array>, x: &Value) -> Option<usize> {
+        const MAX_KEYS: usize = 262_144;
+        const MAX_BYTES: usize = 8 * 1024 * 1024;
+        const MAX_TABLES: usize = 16;
+        let scan = |start| (start..table.rows).find(|&i| table.get(i, 0).is_some_and(|v| lookup_equal(x, v, false)));
+        let identity = Arc::downgrade(table);
+        let Self { tables, keys, bytes } = self;
+        tables.retain(|entry| {
+            if entry.table.strong_count() > 0 {
+                return true;
+            }
+            *keys = keys.saturating_sub(entry.first.len());
+            *bytes = bytes.saturating_sub(entry.bytes);
+            false
+        });
+        let Some(index) = tables.iter_mut().find(|entry| entry.table.ptr_eq(&identity)) else {
+            if tables.len() < MAX_TABLES {
+                tables.push(TableIndex { table: identity, ..TableIndex::default() });
+            }
+            // One-off calls, including first-row hits, never build an index.
+            return scan(0);
+        };
+        // Host-supplied values need not have passed the worksheet text limit.
+        let oversized = |v: &Value| matches!(v, Value::Text(t) if t.len() > 128 * 1024);
+        if oversized(x) {
+            return scan(0);
+        }
+        let key = ExactKey::of(x)?;
+        // Both primary and secondary weights derive from the same lowercase stream.
+        // Verify every hit in case the workbook's comparator gains further tie-breakers.
+        let verified = |row| {
+            if table.get(row, 0).is_some_and(|v| lookup_equal(x, v, false)) { Some(row) } else { scan(0) }
+        };
+        if let Some(&row) = index.first.get(&key) {
+            return verified(row);
+        }
+        while index.scanned < table.rows {
+            let i = index.scanned;
+            if *keys >= MAX_KEYS || *bytes >= MAX_BYTES {
+                return scan(i);
+            }
+            let value = table.get(i, 0);
+            if value.is_some_and(oversized) {
+                return scan(i);
+            }
+            if let Some(k) = value.and_then(ExactKey::of) {
+                let hit = k == key;
+                let row = match index.first.entry(k) {
+                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let size = match entry.key() {
+                            ExactKey::Text(t) => t.capacity(),
+                            _ => 0,
+                        };
+                        if bytes.saturating_add(size) > MAX_BYTES {
+                            return scan(i);
+                        }
+                        *bytes += size;
+                        index.bytes += size;
+                        *keys += 1;
+                        entry.insert(i);
+                        i
+                    }
+                };
+                index.scanned += 1;
+                if hit {
+                    return verified(row);
+                }
+            } else {
+                index.scanned += 1;
+            }
+        }
+        None
+    }
+}
+
+fn vh_lookup(args: &[Arg], vertical: bool, cache: Option<&mut LookupCache>) -> R<Value> {
     let x = needle(args, 0)?;
     let table = as_array(&arg(args, 1)?.value);
     if let Value::Error(e) = &arg(args, 1)?.value {
@@ -161,11 +280,22 @@ fn vh_lookup(args: &[Arg], vertical: bool) -> R<Value> {
     }
     let idx = (idx.trunc() as usize).saturating_sub(1);
     let approx = opt_bool(args, 3, true)?;
-    let (keys, len) = if vertical { (column(&table, 0), table.cols) } else { (row(&table, 0), table.rows) };
+    let (count, len) = if vertical { (table.rows, table.cols) } else { (table.cols, table.rows) };
     if idx >= len {
         return Err(CellError::Ref);
     }
-    let pos = if approx { bsearch_last(&x, &keys, false) } else { find_exact(&x, &keys, true, false) };
+    // Borrow keys directly so a first-row hit never copies the rest of the column.
+    let key = |i| if vertical { table.get(i, 0) } else { table.get(0, i) };
+    let pos = if approx {
+        bsearch_by(&x, count, false, key)
+    } else {
+        let wild = matches!(&x, Value::Text(t) if has_wildcards(t));
+        if let (true, Some(cache), Value::Array(array)) = (vertical && !wild, cache, &arg(args, 1)?.value) {
+            cache.exact(array, &x)
+        } else {
+            (0..count).find(|&i| key(i).is_some_and(|v| lookup_equal(&x, v, wild)))
+        }
+    };
     let pos = pos.ok_or(CellError::NA)?;
     let v = if vertical { table.get(pos, idx) } else { table.get(idx, pos) };
     // An empty target stays blank, as in Excel: ISBLANK sees it as blank and `&` /
@@ -173,12 +303,16 @@ fn vh_lookup(args: &[Arg], vertical: bool) -> R<Value> {
     Ok(v.cloned().unwrap_or(Value::Empty))
 }
 
-fn vlookup(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    vh_lookup(a, true)
+fn vlookup(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
+    vh_lookup(a, true, c.lookup_cache())
+}
+
+pub(crate) fn lifted_vlookup(a: &[Arg], cache: &mut LookupCache) -> Value {
+    crate::util::finish(vh_lookup(a, true, Some(cache)))
 }
 
 fn hlookup(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    vh_lookup(a, false)
+    vh_lookup(a, false, None)
 }
 
 fn lookup(args: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
@@ -607,6 +741,57 @@ mod tests {
 
     fn names() -> Value {
         arr(vec![vec![tv("Apple"), nv(1.0)], vec![tv("Banana"), nv(2.0)], vec![tv("Cherry"), nv(3.0)]])
+    }
+
+    #[test]
+    fn exact_index_preserves_types_duplicates_and_array_identity() {
+        let table = arr(vec![
+            vec![tv("0"), nv(1.0)],
+            vec![nv(-0.0), nv(2.0)],
+            vec![nv(0.0), nv(3.0)],
+            vec![Value::Bool(false), nv(4.0)],
+            vec![tv("ЁЛКА"), nv(5.0)],
+            vec![tv("ёлка"), nv(6.0)],
+        ]);
+        let mut cache = super::LookupCache::default();
+        let mut find = |key| super::lifted_vlookup(&[key, rf(table.clone()), n(2.0), b(false)], &mut cache);
+        is_err(find(t("нет")), CellError::NA);
+        is_err(find(t("нет")), CellError::NA);
+        close(find(n(0.0)), 2.0);
+        close(find(t("0")), 1.0);
+        close(find(b(false)), 4.0);
+        close(find(t("ёлка")), 5.0);
+        close(find(t("Ё*")), 5.0);
+        let changed = arr(vec![vec![nv(0.0), nv(7.0)]]);
+        close(super::lifted_vlookup(&[n(0.0), rf(changed), n(2.0), b(false)], &mut cache), 7.0);
+    }
+
+    #[test]
+    fn exact_index_reuses_the_prefix_for_different_result_columns() {
+        let mut cache = super::LookupCache::default();
+        let table = table();
+        let query = |key, col| [n(key), rf(table.clone()), n(col), b(false)];
+        close(super::lifted_vlookup(&query(1.0, 3.0), &mut cache), 10.0);
+        close(super::lifted_vlookup(&query(3.0, 3.0), &mut cache), 30.0);
+        let other = names();
+        close(super::lifted_vlookup(&[t("banana"), rf(other.clone()), n(2.0), b(false)], &mut cache), 2.0);
+        close(super::lifted_vlookup(&[t("cherry"), rf(other.clone()), n(2.0), b(false)], &mut cache), 3.0);
+        let scanned = cache.tables[0].scanned;
+        assert!(scanned > 0 && cache.tables[1].scanned > 0);
+        is_text(super::lifted_vlookup(&query(2.0, 2.0), &mut cache), "two");
+        assert_eq!(cache.tables[0].scanned, scanned);
+    }
+
+    #[test]
+    fn sorted_lookup_reads_logarithmically_many_keys() {
+        let keys: Vec<_> = (0..65_536).map(|i| Value::Number(f64::from(i))).collect();
+        let reads = std::cell::Cell::new(0);
+        let hit = super::bsearch_by(&Value::Number(52_123.5), keys.len(), false, |i| {
+            reads.set(reads.get() + 1);
+            keys.get(i)
+        });
+        assert_eq!(hit, Some(52_123));
+        assert!(reads.get() <= 40);
     }
 
     #[test]
