@@ -14,8 +14,14 @@ const MAX_NESTED: usize = 64;
 /// Formula evaluations iterative calculation may spend on one recalculation (passes × formulas
 /// evaluated again), however high Maximum Iterations is.
 const MAX_ITERATION_WORK: usize = 10_000_000;
-/// A block's results by last row: its sum and count, or `None` when it can't be summed from constants.
-type BlockSums = std::collections::BTreeMap<u32, Option<(f64, u64)>>;
+/// Exact prefix state at each observed end row, or a permanent barrier for this pass.
+#[derive(Default)]
+struct BlockSums {
+    // Contiguous storage in the usual row-major fill order. A backward
+    // request can reuse an earlier entry without moving the entire column.
+    ends: Vec<u32>,
+    totals: Vec<Option<(f64, f64, u64)>>,
+}
 
 #[derive(Default)]
 struct BlockReads {
@@ -95,9 +101,8 @@ pub(super) struct PassHost<'a> {
     stack_top: usize,
     /// Whether an evaluation ran past the stack budget since the innermost formula started.
     out_of_stack: bool,
-    /// Sum and count of blocks that hold only constants, for `range_sum`. Keyed by sheet, first
-    /// cell and last column; each value maps a last row to the block's result (`None`: the block
-    /// has a formula, a Python cell, an error value or a spilled value, so every longer one has too).
+    /// Stable prefixes keyed by sheet, first cell and last column. Never store
+    /// an unresolved dependency as a permanent barrier: it can settle later.
     sums: HashMap<(usize, CellRef, u32), BlockSums>,
     /// The kept results of the Python cells in the pass: a Python cell isn't evaluated, its
     /// result is laid out (an array spills from the cell, as a formula's does). A reader
@@ -115,13 +120,16 @@ pub(super) struct PassHost<'a> {
 }
 
 impl<'a> PassHost<'a> {
-    pub(super) fn calculate_order(&mut self, dirty: &[Key]) {
+    pub(super) fn calculate_order(&mut self, dirty: &[Key], cancelled: &dyn Fn() -> bool) {
         #[cfg(not(target_arch = "wasm32"))]
         if !self.iterate && self.precision.is_none() && self.saved_formulas.is_none() && self.python.is_empty() {
-            super::parallel::precalculate(self.wb, dirty, self.exprs, &mut self.results);
+            super::parallel::precalculate(self.wb, dirty, self.exprs, &mut self.results, cancelled);
         }
         let precomputed = !self.results.is_empty();
-        for &key in dirty {
+        for (i, &key) in dirty.iter().enumerate() {
+            if i % 256 == 0 && cancelled() {
+                return;
+            }
             if !precomputed || !self.results.contains_key(&key) {
                 self.calculate(key);
             }
@@ -930,36 +938,52 @@ impl Host for PassHost<'_> {
         Some(bounds)
     }
     fn range_sum(&mut self, sheet: usize, range: RangeRef) -> Option<(f64, u64)> {
-        // Constants can't change during a pass, so a block's result stays valid for it. Spills
-        // found in this pass (and iteration, which tracks what a read depends on) go the long way.
-        if self.iterate || self.spills.keys().any(|a| a.0 == sheet) {
+        self.range_prefix(sheet, range).map(|(prior, last, count)| (prior + last, count))
+    }
+    fn range_prefix(&mut self, sheet: usize, range: RangeRef) -> Option<(f64, f64, u64)> {
+        if self.iterate || self.cycle || self.suspend.is_some() || self.spills.keys().any(|a| a.0 == sheet) {
             return None;
         }
         let sh = self.wb.sheet(sheet)?;
         let (key, last) = ((sheet, range.start, range.end.col), range.end.row);
+        // Avoid a cache entry per row for unrelated sliding windows.
+        if self.sums.len() >= 16_384 && !self.sums.contains_key(&key) {
+            return None;
+        }
         let known = self.sums.entry(key).or_default();
-        if let Some(r) = known.get(&last) {
-            return *r;
+        let end = if known.ends.last().is_none_or(|&row| row <= last) { known.ends.len() } else { known.ends.partition_point(|&row| row <= last) };
+        if end > 0 && known.ends[end - 1] == last {
+            return known.totals[end - 1];
         }
         // Start from the longest shorter block of the same rows from the top: summing row-major
         // from there on is the same additions in the same order as one walk from the start.
-        let (from, mut sum, mut count) = match known.range(..last).next_back() {
-            Some((_, None)) => {
-                known.insert(last, None);
-                return None;
-            }
-            Some((&row, &Some((sum, count)))) => (row + 1, sum, count),
-            None => (range.start.row, 0.0, 0),
+        let (from, mut sum, mut tail, mut count) = if end > 0 {
+            let (prior, tail, count) = known.totals[end - 1]?;
+            (known.ends[end - 1] + 1, prior, tail, count)
+        } else {
+            (range.start.row, 0.0, 0.0, 0)
         };
         let rest = RangeRef::new(CellRef::new(from, range.start.col), range.end);
         let mut plain = sh.spill.range(rest.start..=rest.end).all(|(c, _)| !rest.contains(*c));
         if plain {
-            for (_, cell) in sh.cells.iter_range(rest) {
-                match &cell.value {
-                    _ if cell.formula.is_some() || cell.py.is_some() => plain = false,
-                    Value::Error(_) => plain = false,
+            for (at, cell) in sh.cells.iter_range(rest) {
+                #[cfg(test)]
+                super::PREFIX_VISITS.with(|n| n.set(n.get() + 1));
+                let value = if cell.formula.is_some() && self.exprs.contains_key(&(sheet, at)) {
+                    // An unevaluated formula must be visited through compute(),
+                    // even if the workbook has a numeric saved value.
+                    self.results.get(&(sheet, at))?
+                } else {
+                    &cell.value
+                };
+                match value {
+                    _ if cell.py.is_some() => plain = false,
+                    Value::Error(_) | Value::Array(_) => plain = false,
                     Value::Number(n) => {
-                        sum += n;
+                        if count != 0 {
+                            sum += tail;
+                        }
+                        tail = *n;
                         count = u64::saturating_add(count, 1);
                     }
                     _ => {}
@@ -969,8 +993,11 @@ impl Host for PassHost<'_> {
                 }
             }
         }
-        let result = plain.then_some((sum, count));
-        known.insert(last, result);
+        let result = plain.then_some((sum, tail, count));
+        if end == known.ends.len() {
+            known.ends.push(last);
+            known.totals.push(result);
+        }
         result
     }
     fn used_range(&mut self, sheet: usize) -> Option<RangeRef> {

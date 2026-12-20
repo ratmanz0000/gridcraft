@@ -75,6 +75,101 @@ struct Job<'a> {
     result: Option<f64>,
 }
 
+// A copied arithmetic formula needs only two dense columns of operands.
+// Accept simple same-row references and numeric literals. Everything else
+// keeps the normal evaluator, including coercions, errors and spill reads.
+#[derive(Clone, Copy, PartialEq)]
+enum Input {
+    Column(u32),
+    Literal(u64),
+}
+
+impl Input {
+    fn of(expr: &Expr, row: u32) -> Option<Self> {
+        match expr {
+            Expr::Number(n) => Some(Self::Literal(n.to_bits())),
+            Expr::Ref(Reference { sheet: SheetSel::Current, kind: RefKind::Cell(a) }) if a.row == row => Some(Self::Column(a.col)),
+            _ => None,
+        }
+    }
+
+    fn number(self, reader: &mut Reader<'_>, key: Key) -> Option<f64> {
+        match self {
+            Self::Literal(bits) => Some(f64::from_bits(bits)),
+            Self::Column(col) => match reader.cell_value(key.0, CellRef::new(key.1.row, col)) {
+                Value::Number(n) => Some(n),
+                _ => None,
+            },
+        }
+    }
+}
+
+fn family(job: &Job<'_>) -> Option<(BinOp, Input, Input)> {
+    let Expr::Binary(op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div), a, b) = job.expr else { return None };
+    Some((*op, Input::of(a, job.key.1.row)?, Input::of(b, job.key.1.row)?))
+}
+
+fn evaluate_chunk(reader: &mut Reader<'_>, mut jobs: &mut [Job<'_>]) {
+    const MIN_RUN: usize = 32;
+    const MAX_RUN: usize = 4096;
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    while let Some(first) = jobs.first() {
+        let mut len = 1;
+        let shape = family(first);
+        if shape.is_some() {
+            for next in jobs.iter().take(MAX_RUN).skip(1) {
+                if next.key.0 != first.key.0
+                    || next.key.1.col != first.key.1.col
+                    || next.key.1.row != first.key.1.row + len as u32
+                    || family(next) != shape
+                {
+                    break;
+                }
+                len += 1;
+            }
+        }
+        let (run, rest) = jobs.split_at_mut(len);
+        jobs = rest;
+        if len >= MIN_RUN
+            && let Some((op, a, b)) = shape
+        {
+            left.clear();
+            right.clear();
+            reader.blocked = false;
+            for job in run.iter() {
+                let (Some(x), Some(y)) = (a.number(reader, job.key), b.number(reader, job.key)) else { break };
+                left.push(x);
+                right.push(y);
+            }
+            if left.len() == len && !reader.blocked {
+                for ((job, &x), &y) in run.iter_mut().zip(&left).zip(&right) {
+                    let value = match op {
+                        BinOp::Add => gridcraft_core::arith::snap_add(x, y),
+                        BinOp::Sub => gridcraft_core::arith::snap_add(x, -y),
+                        BinOp::Mul => x * y,
+                        BinOp::Div if y != 0.0 => x / y,
+                        _ => continue,
+                    };
+                    if let Value::Number(n) = Value::number(value) {
+                        job.result = Some(n);
+                    }
+                }
+                continue;
+            }
+        }
+        for job in run {
+            reader.blocked = false;
+            let mut ev = Evaluator::new(reader, job.key.0, job.key.1);
+            if let Value::Number(n) = ev.value_root(job.expr)
+                && !reader.blocked
+            {
+                job.result = Some(n);
+            }
+        }
+    }
+}
+
 fn level(wb: &Workbook, exprs: &Expressions, settled: &HashMap<Key, Value>, jobs: &mut [Job<'_>], threads: usize) -> bool {
     let chunk_size = jobs.len().div_ceil(threads);
     thread::scope(|scope| {
@@ -83,15 +178,7 @@ fn level(wb: &Workbook, exprs: &Expressions, settled: &HashMap<Key, Value>, jobs
         for chunk in jobs.chunks_mut(chunk_size) {
             let worker = thread::Builder::new().name("gridcraft-arithmetic".into()).stack_size(2 * 1024 * 1024).spawn_scoped(scope, move || {
                 let mut reader = Reader { wb, dirty: exprs, settled, blocked: false };
-                for job in chunk {
-                    reader.blocked = false;
-                    let mut ev = Evaluator::new(&mut reader, job.key.0, job.key.1);
-                    if let Value::Number(x) = ev.value_root(job.expr)
-                        && !reader.blocked
-                    {
-                        job.result = Some(x);
-                    }
-                }
+                evaluate_chunk(&mut reader, chunk);
             });
             match worker {
                 Ok(handle) => workers.push(handle),
@@ -110,7 +197,7 @@ fn level(wb: &Workbook, exprs: &Expressions, settled: &HashMap<Key, Value>, jobs
     })
 }
 
-pub(super) fn precalculate(wb: &Workbook, dirty: &[Key], exprs: &Expressions, results: &mut HashMap<Key, Value>) {
+pub(super) fn precalculate(wb: &Workbook, dirty: &[Key], exprs: &Expressions, results: &mut HashMap<Key, Value>, cancelled: &dyn Fn() -> bool) {
     if exprs.len() < MIN_LEVEL {
         return;
     }
@@ -119,6 +206,9 @@ pub(super) fn precalculate(wb: &Workbook, dirty: &[Key], exprs: &Expressions, re
         return;
     }
     for batch in dirty.chunks(MAX_BATCH) {
+        if cancelled() {
+            return;
+        }
         let mut jobs = Vec::new();
         for &key in batch {
             let Some(expr) = exprs.get(&key) else { continue };
@@ -154,6 +244,30 @@ mod tests {
     use super::{CellRef, Expressions, HashMap, Job, Value, Workbook, arithmetic, level};
     use gridcraft_model::Cell;
     use std::sync::Arc;
+
+    #[test]
+    fn copied_arithmetic_keeps_scalar_rounding_and_defers_zero_divisors() -> Result<(), String> {
+        let mut wb = Workbook::new();
+        let sh = wb.sheet_mut(0).ok_or("no sheet")?;
+        let mut exprs = Expressions::default();
+        let mut keys = Vec::new();
+        for row in 0..128 {
+            sh.set_cell(CellRef::new(row, 0), Cell::value(Value::Number(1.0)));
+            sh.set_cell(CellRef::new(row, 1), Cell::value(Value::Number(if row == 20 { 0.0 } else { 1.0 + f64::EPSILON })));
+            let key = (0, CellRef::new(row, 2));
+            let n = row + 1;
+            let op = if row < 64 { "/" } else { "-" };
+            let expr = gridcraft_formula::parse(&format!("A{n}{op}B{n}")).map_err(|e| e.to_string())?;
+            exprs.insert(key, Arc::new(expr));
+            keys.push(key);
+        }
+        let mut jobs: Vec<_> = keys.iter().filter_map(|key| exprs.get(key).map(|expr| Job { key: *key, expr, result: None })).collect();
+        assert!(level(&wb, &exprs, &HashMap::default(), &mut jobs, 2));
+        assert_eq!(jobs[20].result, None);
+        assert_eq!(jobs[32].result, Some(1.0 / (1.0 + f64::EPSILON)));
+        assert_eq!(jobs[80].result, Some(0.0));
+        Ok(())
+    }
 
     #[test]
     fn workers_do_not_read_pending_cached_values_or_cycles() -> Result<(), String> {

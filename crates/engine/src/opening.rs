@@ -1,6 +1,7 @@
 //! One background calculation per session bounds memory when several books open.
 use super::{Calc, DocState, EngineError, Result, Session, Workbook};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{Builder, JoinHandle};
 
 #[derive(Default)]
@@ -9,6 +10,7 @@ pub(super) struct Queue {
     pub(super) ready: Option<(String, Prepared)>,
     pub(super) interactive: bool,
     running: Option<Job>,
+    paused: std::collections::HashSet<u64>,
     failed: std::collections::HashMap<u64, u64>,
 }
 
@@ -75,7 +77,8 @@ struct Job {
     uid: u64,
     revision: u64,
     source: Arc<Workbook>,
-    handle: JoinHandle<(Workbook, Calc)>,
+    cancel: Arc<AtomicBool>,
+    handle: JoinHandle<Option<(Workbook, Calc)>>,
 }
 
 impl Job {
@@ -86,17 +89,14 @@ impl Job {
     fn start(d: &DocState) -> Result<Self> {
         let source = d.wb.clone();
         let input = source.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
         let handle = Builder::new()
             .name("workbook-recalc".into())
             .stack_size(8 * 1024 * 1024)
-            .spawn(move || {
-                let mut wb = (*input).clone();
-                let mut calc = Calc::new();
-                calc.recalc_all(&mut wb);
-                (wb, calc)
-            })
+            .spawn(move || Calc::recalc_snapshot((*input).clone(), flag))
             .map_err(|e| EngineError::Other(e.to_string()))?;
-        Ok(Self { uid: d.uid, revision: d.revision, source, handle })
+        Ok(Self { uid: d.uid, revision: d.revision, source, cancel, handle })
     }
 }
 
@@ -121,19 +121,38 @@ pub(super) fn large_formula_book(wb: &Workbook) -> bool {
 }
 
 impl Session {
+    pub fn open_recalc_paused(&self, uid: u64) -> bool {
+        self.opening.paused.contains(&uid)
+    }
+
+    /// Pause discards the worker's private copy. Resume starts from the latest edits.
+    pub fn pause_open_recalc(&mut self, uid: u64, pause: bool) {
+        if pause && self.docs.iter().any(|d| d.uid == uid && d.wb.opening_recalc) {
+            self.opening.paused.insert(uid);
+            if let Some(job) = self.opening.running.as_ref().filter(|j| j.uid == uid) {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+        } else {
+            self.opening.paused.remove(&uid);
+        }
+    }
+
     pub fn open_recalc_failed(&self, d: &DocState) -> bool {
         self.opening.failed.get(&d.uid) == Some(&d.revision)
     }
 
     fn publish_open(&mut self, job: Job) -> Result<()> {
         let Some(i) = self.document_index(job.uid) else { return Ok(()) };
-        if !job.matches(&self.docs[i]) || self.in_group(job.uid) {
+        if job.cancel.load(Ordering::Relaxed) || !job.matches(&self.docs[i]) || self.in_group(job.uid) {
             return Ok(());
         }
-        let (wb, calc) = job.handle.join().map_err(|_| {
+        let Some((wb, calc)) = job.handle.join().map_err(|_| {
             self.opening.failed.insert(job.uid, job.revision);
             EngineError::Other("Workbook recalculation failed. Save to retry.".into())
-        })?;
+        })?
+        else {
+            return Ok(());
+        };
         self.opening.failed.remove(&job.uid);
         let d = &mut self.docs[i];
         let clean = !d.is_dirty();
@@ -149,13 +168,21 @@ impl Session {
     /// Never wait for a running calculation on a normal frame. Edits and undo
     /// carry the pending flag, so discarded results automatically get replaced.
     pub fn poll_open_recalc(&mut self) -> Result<bool> {
-        if self.opening.running.as_ref().is_some_and(|j| !j.handle.is_finished()) {
-            return Ok(true);
+        self.opening.paused.retain(|uid| self.docs.iter().any(|d| d.uid == *uid && d.wb.opening_recalc));
+        if let Some(job) = &self.opening.running {
+            if !self.docs.iter().any(|d| job.matches(d)) {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+            if !job.handle.is_finished() {
+                return Ok(true);
+            }
         }
         if let Some(job) = self.opening.running.take() {
             self.publish_open(job)?;
         }
-        if let Some(d) = self.docs.iter().find(|d| d.wb.opening_recalc && !self.in_group(d.uid) && !self.open_recalc_failed(d)) {
+        if let Some(d) =
+            self.docs.iter().find(|d| d.wb.opening_recalc && !self.open_recalc_paused(d.uid) && !self.in_group(d.uid) && !self.open_recalc_failed(d))
+        {
             self.opening.running = Some(Job::start(d).inspect_err(|_| {
                 self.opening.failed.insert(d.uid, d.revision);
             })?);
@@ -169,7 +196,9 @@ impl Session {
         if self.in_group(d.uid) {
             return Err(EngineError::Other("Finish editing before saving calculated values.".into()));
         }
-        if self.opening.running.as_ref().is_some_and(|job| job.matches(d))
+        let uid = d.uid;
+        self.opening.paused.remove(&uid);
+        if self.opening.running.as_ref().is_some_and(|job| !job.cancel.load(Ordering::Relaxed) && self.active().is_some_and(|d| job.matches(d)))
             && let Some(job) = self.opening.running.take()
         {
             return self.publish_open(job);

@@ -403,7 +403,7 @@ impl<'h> Evaluator<'h> {
                     }
                     Value::from(Array::row(vals))
                 }
-                Ev::R(areas) if spec.name == "VLOOKUP" && i == 1 => match areas.as_slice() {
+                Ev::R(areas) if matches!(spec.name, "VLOOKUP" | "HLOOKUP") && i == 1 => match areas.as_slice() {
                     [area] => self.read_area_value(area, true),
                     _ => Value::Error(CellError::Value),
                 },
@@ -457,8 +457,6 @@ impl<'h> Evaluator<'h> {
     fn aggregate_area(&mut self, kind: Agg, a: &Area, acc: &mut Acc) -> Result<(), Ev> {
         if !a.range.is_single() {
             // COUNT never reads the sum, so it may reuse every block's remembered count.
-            // SUM and AVERAGE must walk so SUM can snap only its last addition (the remembered
-            // block sum does not keep that last add).
             if kind == Agg::Count
                 && let Some((_sum, count)) = self.host.range_sum(a.sheet, a.range)
             {
@@ -470,6 +468,16 @@ impl<'h> Evaluator<'h> {
             let r = self.read_range(a);
             if !self.spend(u64::from(r.height()) * u64::from(r.width())) {
                 return Err(err(CellError::Calc));
+            }
+            // A prefix can only start the accumulator. Adding it after another
+            // number would regroup floating-point operations. Charge work even
+            // on a hit so LAMBDA and array evaluations keep their limits.
+            if kind != Agg::Count
+                && acc.empty()
+                && let Some(prefix) = self.host.range_prefix(a.sheet, a.range)
+            {
+                acc.seed_prefix(prefix);
+                return Ok(());
             }
             let mut error = None;
             let walked = self.host.visit_range(a.sheet, a.range, &mut |v| match acc.add_cell(kind, v) {
@@ -553,7 +561,7 @@ mod tests {
         // not be what a new arm gives. So every name `Evaluator::call` matches is in one of
         // `call_gives`'s explicit lists, read from the source of both, and every special function
         // is a function to `call_gives`.
-        let source = include_str!("call.rs");
+        let source = &include_str!("call.rs").replace("\r\n", "\n");
         let dispatch = between(source, "pub(super) fn call(&mut self, name: &str, args: &[Expr]) -> Ev {", "\n        }\n");
         let arms: Vec<&str> = dispatch
             .lines()
@@ -567,7 +575,7 @@ mod tests {
         for name in &arms {
             assert!(listed.contains(name), "{name} is dispatched by `Evaluator::call` but not listed in `call_gives`");
         }
-        let special = include_str!("special.rs");
+        let special = &include_str!("special.rs").replace("\r\n", "\n");
         let is_special = quoted_names(between(special, "pub(super) fn is_special(n: &str) -> bool {", "\n}\n"));
         assert!(is_special.contains(&"LAMBDA"), "the scan of `is_special` finds LAMBDA: {is_special:?}");
         for name in is_special.iter().chain(crate::SPECIAL_FUNCTIONS) {

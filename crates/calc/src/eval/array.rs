@@ -42,6 +42,16 @@ impl Acc {
         self.count = self.count.saturating_add(count);
     }
 
+    pub(super) fn empty(&self) -> bool {
+        self.last.is_none() && self.count == 0
+    }
+
+    pub(super) fn seed_prefix(&mut self, (sum, last, count): (f64, f64, u64)) {
+        self.sum = sum;
+        self.last = (count != 0).then_some(last);
+        self.count = count;
+    }
+
     /// Takes a value found inside a reference: only numbers count. `Err` is an error value that
     /// ends `SUM` and `AVERAGE`; `COUNT` skips errors.
     pub(super) fn add_cell(&mut self, kind: Agg, v: &Value) -> Result<(), CellError> {

@@ -46,6 +46,9 @@ pub use saved_formulas::SavedFormulaReason;
 /// Calculation state kept beside a workbook.
 #[derive(Clone, Debug)]
 pub struct Calc {
+    // Set only on a private snapshot. An interrupted graph must never escape
+    // into a live workbook or be reused for incremental calculation.
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub graph: Graph,
     rng: u64,
     /// Fixed "now" for deterministic tests; `None` = system clock.
@@ -183,6 +186,7 @@ impl Default for Calc {
             name_areas: 0,
             name_charges: HashMap::default(),
             visibility_readers: HashSet::default(),
+            cancel: None,
             iterative: false,
             saved_formulas: HashMap::default(),
         }
@@ -305,7 +309,10 @@ impl Calc {
         self.name_charges.clear();
         self.visibility_readers.clear();
         for (si, sheet) in wb.sheets.iter().enumerate() {
-            for (c, cell) in sheet.cells.iter() {
+            for (i, (c, cell)) in sheet.cells.iter().enumerate() {
+                if i % 256 == 0 && self.cancelled() {
+                    return;
+                }
                 if cell.value == Value::Error(CellError::Spill) {
                     self.spill_errors.insert((si, c));
                 }
@@ -429,12 +436,30 @@ impl Calc {
         self.recalc_all_recording(wb, None);
     }
 
+    fn cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Calculate on an isolated copy, returning nothing if it became obsolete.
+    pub fn recalc_snapshot(mut wb: Workbook, cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Option<(Workbook, Self)> {
+        let mut calc = Self { cancel: Some(cancel), ..Self::default() };
+        calc.recalc_all(&mut wb);
+        if calc.cancelled() {
+            return None;
+        }
+        calc.cancel = None;
+        Some((wb, calc))
+    }
+
     fn recalc_all_recording(&mut self, wb: &mut Workbook, retained: Option<&mut HashMap<Key, SavedFormulaReason>>) {
         // Keep the store's row-major traversal instead of recovering an unordered
         // list from the graph and sorting hundreds of thousands of keys on open.
         let mut all = Vec::new();
         let started = prof_now();
         self.rebuild_collecting(wb, |key| all.push(key));
+        if self.cancelled() {
+            return;
+        }
         if std::env::var_os("GRIDCRAFT_PROFILE").is_some() {
             eprintln!("  dependency graph {} cells {:.1} ms", all.len(), prof_now() - started);
         }
@@ -473,6 +498,9 @@ impl Calc {
     fn run_and_resolve(&mut self, wb: &mut Workbook, dirty: Vec<Key>, full: bool, retained: Option<&mut HashMap<Key, SavedFormulaReason>>) {
         let unindexed = Self::unindexed_reports(wb);
         self.run(wb, dirty, full, retained);
+        if self.cancelled() {
+            return;
+        }
         if unindexed > 0 && Self::unindexed_reports(wb) < unindexed {
             self.resolve_indexed_readers(wb);
         }
@@ -796,7 +824,10 @@ impl Calc {
             }
             let mut exprs: HashMap<Key, std::sync::Arc<Expr>> = HashMap::with_capacity_and_hasher(dirty.len(), Default::default());
             let mut python = HashMap::default();
-            for k in &dirty {
+            for (i, k) in dirty.iter().enumerate() {
+                if i % 256 == 0 && self.cancelled() {
+                    return;
+                }
                 let Some(cell) = wb.sheet(k.0).and_then(|s| s.cell(k.1)) else { continue };
                 if let Some(e) = cell.formula.as_ref().and_then(|f| f.expr_arc()) {
                     exprs.insert(*k, e);
@@ -816,7 +847,10 @@ impl Calc {
                 }
                 host.standing = Some(&self.standing);
                 host.iterate = wb.calc.iterative;
-                host.calculate_order(&dirty);
+                host.calculate_order(&dirty, &|| self.cancelled());
+                if self.cancelled() {
+                    return;
+                }
                 if host.iterate && !host.members.is_empty() {
                     let passes = host.iterate_loops(&dirty, wb.calc.max_iterations, wb.calc.max_change);
                     if std::env::var_os("GRIDCRAFT_PROFILE").is_some() {
@@ -995,6 +1029,7 @@ impl Calc {
 #[cfg(test)]
 thread_local! {
     pub(crate) static OWNER_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static PREFIX_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether the array at `anchor` (with the area the sheet showed for it) can't be laid out over

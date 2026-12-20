@@ -300,6 +300,11 @@ pub trait Host {
     fn range_sum(&mut self, _sheet: usize, _range: RangeRef) -> Option<(f64, u64)> {
         None
     }
+    /// Unrounded prefix, final number and numeric count. Keeping the final
+    /// operand separate preserves SUM's one-time cancellation rule.
+    fn range_prefix(&mut self, _sheet: usize, _range: RangeRef) -> Option<(f64, f64, u64)> {
+        None
+    }
     /// While a formula is calculated on demand inside another one: `stack_position()` where the
     /// outermost one started, which the stack budget is counted from.
     fn stack_top(&self) -> Option<usize> {

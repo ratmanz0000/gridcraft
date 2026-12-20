@@ -499,14 +499,25 @@ pub fn status_bar(app: &mut SheetApp, ui: &mut Ui) {
                     ui.spinner();
                     ui.label(app.ui.language.tr("Opening workbook…"));
                 }
-                if let Some(d) = app.session.active() {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if d.wb.opening_recalc && app.session.open_recalc_failed(d) {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(d) = app.session.active().filter(|d| d.wb.opening_recalc) {
+                    let uid = d.uid;
+                    if app.session.open_recalc_failed(d) {
                         ui.label(app.ui.language.tr("Recalculation failed. Save to retry."));
-                    } else if d.wb.opening_recalc {
+                    } else if app.session.open_recalc_paused(uid) {
+                        ui.label(app.ui.language.tr("Showing saved values"));
+                        if ui.small_button(app.ui.language.tr("Resume calculation")).clicked() {
+                            app.session.pause_open_recalc(uid, false);
+                        }
+                    } else {
                         ui.spinner();
                         ui.label(app.ui.language.tr("Recalculating saved values…"));
+                        if ui.small_button(app.ui.language.tr("Pause calculation")).clicked() {
+                            app.session.pause_open_recalc(uid, true);
+                        }
                     }
+                }
+                if let Some(d) = app.session.active() {
                     if d.wb.vba_project.is_some() {
                         ui.add_space(12.0);
                         text(ui, egui::RichText::new("Macros preserved (not executed)").font(theme::ui_font(12.5)).color(t.danger));

@@ -1028,7 +1028,7 @@ fn column_filter_choices(wb: &Workbook, sheet: usize, col: u32, eligible_only: b
         };
         let date = if let Value::Number(n) = v
             && !has_visible_formula
-            && crate::display::parsed(&wb.styles.get(sh.style_id(c)).num_fmt).date_shape(n).is_some_and(|(date, _)| date)
+            && crate::display::parsed(wb.styles.get(sh.style_id(c)).num_fmt.as_str()).date_shape(n).is_some_and(|(date, _)| date)
         {
             gridcraft_core::date::datetime_from_serial(wb.date_system, n).map(|d| (d.year, d.month, d.day))
         } else {

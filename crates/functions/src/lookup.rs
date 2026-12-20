@@ -185,17 +185,20 @@ pub struct LookupCache {
 #[derive(Debug, Default)]
 struct TableIndex {
     table: Weak<Array>,
+    vertical: bool,
     first: HashMap<ExactKey, usize>,
     scanned: usize,
     bytes: usize,
 }
 
 impl LookupCache {
-    fn exact(&mut self, table: &Arc<Array>, x: &Value) -> Option<usize> {
+    fn exact(&mut self, table: &Arc<Array>, x: &Value, vertical: bool) -> Option<usize> {
         const MAX_KEYS: usize = 262_144;
         const MAX_BYTES: usize = 8 * 1024 * 1024;
         const MAX_TABLES: usize = 16;
-        let scan = |start| (start..table.rows).find(|&i| table.get(i, 0).is_some_and(|v| lookup_equal(x, v, false)));
+        let len = if vertical { table.rows } else { table.cols };
+        let at = |i| if vertical { table.get(i, 0) } else { table.get(0, i) };
+        let scan = |start| (start..len).find(|&i| at(i).is_some_and(|v| lookup_equal(x, v, false)));
         let identity = Arc::downgrade(table);
         let Self { tables, keys, bytes } = self;
         tables.retain(|entry| {
@@ -206,9 +209,9 @@ impl LookupCache {
             *bytes = bytes.saturating_sub(entry.bytes);
             false
         });
-        let Some(index) = tables.iter_mut().find(|entry| entry.table.ptr_eq(&identity)) else {
+        let Some(index) = tables.iter_mut().find(|entry| entry.vertical == vertical && entry.table.ptr_eq(&identity)) else {
             if tables.len() < MAX_TABLES {
-                tables.push(TableIndex { table: identity, ..TableIndex::default() });
+                tables.push(TableIndex { table: identity, vertical, ..TableIndex::default() });
             }
             // One-off calls, including first-row hits, never build an index.
             return scan(0);
@@ -222,17 +225,17 @@ impl LookupCache {
         // Both primary and secondary weights derive from the same lowercase stream.
         // Verify every hit in case the workbook's comparator gains further tie-breakers.
         let verified = |row| {
-            if table.get(row, 0).is_some_and(|v| lookup_equal(x, v, false)) { Some(row) } else { scan(0) }
+            if at(row).is_some_and(|v| lookup_equal(x, v, false)) { Some(row) } else { scan(0) }
         };
         if let Some(&row) = index.first.get(&key) {
             return verified(row);
         }
-        while index.scanned < table.rows {
+        while index.scanned < len {
             let i = index.scanned;
             if *keys >= MAX_KEYS || *bytes >= MAX_BYTES {
                 return scan(i);
             }
-            let value = table.get(i, 0);
+            let value = at(i);
             if value.is_some_and(oversized) {
                 return scan(i);
             }
@@ -290,8 +293,8 @@ fn vh_lookup(args: &[Arg], vertical: bool, cache: Option<&mut LookupCache>) -> R
         bsearch_by(&x, count, false, key)
     } else {
         let wild = matches!(&x, Value::Text(t) if has_wildcards(t));
-        if let (true, Some(cache), Value::Array(array)) = (vertical && !wild, cache, &arg(args, 1)?.value) {
-            cache.exact(array, &x)
+        if let (false, Some(cache), Value::Array(array)) = (wild, cache, &arg(args, 1)?.value) {
+            cache.exact(array, &x, vertical)
         } else {
             (0..count).find(|&i| key(i).is_some_and(|v| lookup_equal(&x, v, wild)))
         }
@@ -311,8 +314,8 @@ pub(crate) fn lifted_vlookup(a: &[Arg], cache: &mut LookupCache) -> Value {
     crate::util::finish(vh_lookup(a, true, Some(cache)))
 }
 
-fn hlookup(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
-    vh_lookup(a, false, None)
+fn hlookup(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
+    vh_lookup(a, false, c.lookup_cache())
 }
 
 fn lookup(args: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
@@ -764,6 +767,18 @@ mod tests {
         close(find(t("Ё*")), 5.0);
         let changed = arr(vec![vec![nv(0.0), nv(7.0)]]);
         close(super::lifted_vlookup(&[n(0.0), rf(changed), n(2.0), b(false)], &mut cache), 7.0);
+    }
+
+    #[test]
+    fn horizontal_and_vertical_indexes_do_not_share_positions() {
+        let mut cache = super::LookupCache::default();
+        let table = arr(vec![vec![nv(1.0), nv(3.0), nv(2.0)], vec![nv(2.0), nv(7.0), nv(9.0)]]);
+        for _ in 0..3 {
+            let args = [n(2.0), rf(table.clone()), n(2.0), b(false)];
+            assert_eq!(super::vh_lookup(&args, true, Some(&mut cache)), Ok(nv(7.0)));
+            assert_eq!(super::vh_lookup(&args, false, Some(&mut cache)), Ok(nv(9.0)));
+        }
+        assert_eq!(cache.tables.len(), 2);
     }
 
     #[test]

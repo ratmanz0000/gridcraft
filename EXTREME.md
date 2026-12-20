@@ -15,4 +15,11 @@ This independent fork is based on [GridCraft 894b418b](https://github.com/storyt
 - [Range reuse](https://github.com/storytold/gridcraft/pull/3364) and [calculation levels](https://github.com/storytold/gridcraft/pull/2319). The native scheduler handles eligible independent numeric expressions in bounded batches on up to four threads. Complex formulas retain the existing evaluator. [Scaling work](https://github.com/storytold/gridcraft/pull/208) was reviewed for context.
 - [Visibility-dependent recalculation](https://github.com/storytold/gridcraft/pull/4569) informed the filter changes. Manual and iterative models can still require a full calculation.
 
+### Experimental calculation paths
+
+- Consecutive copies of simple same-row arithmetic can use two temporary numeric vectors in native parallel calculation. The workbook storage format stays unchanged. No Arrow runtime is required.
+- SUM and AVERAGE can share expanding ranges within a pass. The cache keeps the final addend separate to preserve rounding. A new calculation starts with an empty cache and uses the existing dependency graph to select affected cells.
+- Exact horizontal and vertical table searches use separate indexes. Approximate matches and wildcard searches keep their existing rules.
+- Pause in the status bar cancels background calculation after opening at the next checkpoint. Saved values can remain stale. Resume starts a fresh pass with current edits. Saving also requires fresh results and can block.
+
 The Windows application uses a separate Extreme settings subfolder. The upstream automatic updater is disabled. Check for Updates opens the fork's release page. The executable includes license notices in the About dialog. The binary is distributed unsigned. Keep backups when trying the preview.

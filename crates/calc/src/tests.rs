@@ -1981,6 +1981,59 @@ fn a_bare_root_add_or_sub_snaps_a_near_cancellation_to_zero() {
 }
 
 #[test]
+fn growing_sum_and_average_read_the_input_column_once_per_pass() {
+    let mut t = T::new();
+    let sh = t.wb.sheet_mut(0).unwrap();
+    for row in 0..1024 {
+        sh.set_cell(CellRef::new(row, 0), Cell::value(Value::Number(1.0)));
+        if row > 0 {
+            for (col, name) in [(1, "SUM"), (2, "AVERAGE")] {
+                sh.set_cell(CellRef::new(row, col), Cell::formula(Formula::new(&format!("={name}(A$1:A{})", row + 1))));
+            }
+        }
+    }
+    crate::recalc::PREFIX_VISITS.with(|n| n.set(0));
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!(t.num("B1024"), 1024.0);
+    assert_eq!(t.num("C1024"), 1.0);
+    assert_eq!(crate::recalc::PREFIX_VISITS.with(|n| n.get()), 1024);
+    t.set("A1024", "2");
+    assert_eq!(t.num("B1024"), 1025.0);
+    assert!(t.calc.last_recalc_cells < 10);
+}
+
+#[test]
+fn running_totals_keep_the_unsnapped_tail_and_refresh_after_edits() {
+    let mut t = T::new();
+    t.put("A1", 1.0);
+    t.put("A2", -(1.0 + ULP1));
+    t.put("A4", 0.0);
+    for (at, formula) in [
+        ("B2", "=SUM(A$1:A2)"),
+        ("B3", "=SUM(A$1:A3)"),
+        ("B4", "=SUM(A$1:A4)"),
+        ("C4", "=AVERAGE(A$1:A4)"),
+        ("D4", "=SUM(7,A$1:A4)"),
+        ("E4", "=COUNT(A$1:A4)"),
+    ] {
+        t.set(at, formula);
+    }
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!(t.num("B2"), 0.0);
+    assert_eq!(t.num("B3"), 0.0);
+    assert_eq!(t.num("B4"), -ULP1);
+    assert_eq!(t.num("C4"), -ULP1 / 3.0);
+    assert_eq!(t.num("D4"), 7.0);
+    assert_eq!(t.num("E4"), 3.0);
+    t.set("A2", "=A1+2");
+    assert_eq!(t.num("B4"), 4.0);
+    assert_eq!(t.num("C4"), 4.0 / 3.0);
+    t.set("A3", "=1/0");
+    assert_eq!(t.get("B4"), Value::Error(CellError::Div0));
+    assert_eq!(t.num("E4"), 3.0);
+}
+
+#[test]
 fn sum_snaps_its_last_addition_when_it_folds_a_range_in_place() {
     // SUM, COUNT and AVERAGE fold ranges over the stored cells instead of calling SUM; the fold must
     // keep SUM's rule: only the last number added snaps, and a blank cell adds no number.

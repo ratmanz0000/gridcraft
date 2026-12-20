@@ -9256,6 +9256,32 @@ fn interactive_xlsx_shows_cached_values_before_background_publication() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn paused_open_does_not_publish_and_save_restarts_from_edits() {
+    let mut wb = gridcraft_model::Workbook::new();
+    wb.opening_recalc = true;
+    let sheet = wb.sheet_mut(0).unwrap();
+    sheet.cells.set(
+        CellRef::new(0, 1),
+        gridcraft_model::Cell { value: Value::Number(77.0), ..gridcraft_model::Cell::formula(gridcraft_model::Formula::new("=A1*2")) },
+    );
+    let mut session = Session::new();
+    session.add_document(crate::DocState::from_saved(wb, None, "saved".into(), crate::Trust::FromFile));
+    let uid = session.doc().unwrap().uid;
+    assert!(session.poll_open_recalc().unwrap());
+    session.pause_open_recalc(uid, true);
+    while session.poll_open_recalc().unwrap() {
+        std::thread::yield_now();
+    }
+    assert_eq!(v(&session, "B1"), Value::Number(77.0));
+    session.execute("cell.set", json!({"cell":"A1","input":"6"})).unwrap();
+    assert!(!session.poll_open_recalc().unwrap());
+    session.execute("file.saveBytes", json!({"format":"xlsx"})).unwrap();
+    assert!(!session.open_recalc_paused(uid));
+    assert_eq!(v(&session, "B1"), Value::Number(12.0));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn opening_recalculation_preserves_edits_and_save_state() {
     use gridcraft_model::{Cell, Formula, Workbook};
     for edit in [false, true] {
