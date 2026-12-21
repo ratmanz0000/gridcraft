@@ -4387,6 +4387,22 @@ fn link_target(path: &std::path::Path) -> String {
     after.split_once('"').unwrap().0.to_string()
 }
 
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn interactive_linked_open_keeps_saved_values_without_a_modal() {
+    let mut session = s();
+    let bytes = linked_workbook("Missing.xlsx");
+    let result = session.open_interactive(json!({"name":"Dest.xlsx","base64":crate::io::base64_encode(&bytes)})).unwrap();
+    assert!(result["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("external workbooks")));
+    assert!(!session.take_ui_requests().iter().any(|r| matches!(r, crate::UiRequest::Message(_))));
+    assert_eq!(v(&session, "B1"), Value::Number(10.0));
+    session.execute("cell.set", json!({"cell":"C1","input":"=B1*2"})).unwrap();
+    session.execute("formulas.calculateNow", json!({})).unwrap();
+    assert_eq!(v(&session, "C1"), Value::Number(20.0));
+    session.execute("cell.set", json!({"cell":"B1","input":"=5"})).unwrap();
+    assert_eq!(v(&session, "C1"), Value::Number(10.0));
+}
+
 /// Save As into another folder keeps the link on the same file, as Excel does: the relative path
 /// is rewritten from the new folder (#801).
 #[test]
@@ -6746,6 +6762,7 @@ fn icon_set_thresholds_from_files_pick_the_icon() {
     sh.cond_formats = vec![CondFormat {
         ranges: vec![gridcraft_core::RangeRef::parse("A1:A5").unwrap()],
         rule: CfRule::IconSet {
+            extended: None,
             set: "3Arrows".into(),
             thresholds: vec![CfValueKind::Percent(0.0), CfValueKind::Number(10.0), CfValueKind::Number(25.0)],
             reverse: false,
@@ -9212,11 +9229,177 @@ mod seams;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn staged_open_imports_by_content_without_overwriting_sources() {
+    for (label, bytes, formula) in [("xls", xls_fixture(), true), ("xlsb", xlsb_fixture(), true), ("ods", ods_fixture(), false)] {
+        let path = std::env::temp_dir().join(format!("staged-{label}-{}.xlsx", unique_nonce()));
+        std::fs::write(&path, &bytes).unwrap();
+        let mut session = s();
+        let opened = session.open_interactive(json!({"path":path})).unwrap();
+        assert_eq!(opened["importing"], true);
+        while session.poll_import().unwrap().is_none() {
+            std::thread::yield_now();
+        }
+        let result = session.open_interactive(json!({"path":path})).unwrap();
+        assert_eq!(result["recalculating"], formula);
+        assert!(session.doc().unwrap().path.is_none());
+        assert_eq!(v(&session, "A1"), Value::Number(42.0));
+        while session.poll_open_recalc().unwrap() {
+            std::thread::yield_now();
+        }
+        assert_eq!(session.doc().unwrap().calc.last_recalc_cells, 0);
+        if label == "xls" {
+            session.execute("cell.set", json!({"cell":"A1","input":"50"})).unwrap();
+            assert_eq!(v(&session, "A2"), Value::Number(100.0));
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn array_cache_open_repairs_only_missing_children_and_tracks_edits() {
+    use gridcraft_core::RangeRef;
+    use gridcraft_model::{Cell, Formula, Workbook};
+    let mut wb = Workbook::new();
+    let sh = wb.sheet_mut(0).unwrap();
+    for j in 0..240 {
+        let r = 2 * j;
+        let top = CellRef::new(r, 1);
+        let bottom = CellRef::new(r + 1, 1);
+        let range = RangeRef::new(top, bottom);
+        let n = f64::from(r + 1);
+        sh.set_value(CellRef::new(r, 0), Value::Number(n));
+        sh.set_value(CellRef::new(r + 1, 0), Value::Number(n + 1.));
+        let mut f = if j % 2 == 0 {
+            let mut f = Formula::new(&format!("A{}:A{}*1", r + 1, r + 2));
+            f.array = Some(range);
+            f
+        } else {
+            Formula::new(&format!("SEQUENCE(2,1,A{})", r + 1))
+        };
+        f.dynamic = j % 2 == 1;
+        sh.cells.set(top, Cell { value: Value::Number(n), ..Cell::formula(f) });
+        sh.spill_ranges.insert(top, range);
+        sh.spill.insert(bottom, Value::Number(n + 1.));
+        sh.cells.set(CellRef::new(r, 2), Cell { value: Value::Number(2. * (n + 1.)), ..Cell::formula(Formula::new(&format!("B{}*2", r + 2))) });
+    }
+    for missing in [false, true] {
+        if missing {
+            let sh = wb.sheet_mut(0).unwrap();
+            sh.spill.remove(&CellRef::new(1, 1));
+            sh.cells.get_mut(CellRef::new(0, 2)).unwrap().value = Value::Number(99.);
+        }
+        let bytes = gridcraft_xlsx::write_xlsx(&wb).unwrap();
+        let mut s = Session::new();
+        s.start_import("arrays.xlsx".into(), bytes, gridcraft_xlsx::Format::Xlsx).unwrap();
+        while s.poll_import().unwrap().is_none() {
+            std::thread::yield_now();
+        }
+        s.open_interactive(json!({"path":"arrays.xlsx"})).unwrap();
+        assert_eq!(v(&s, "B2"), Value::Number(2.));
+        assert_eq!(v(&s, "B480"), Value::Number(480.));
+        assert_eq!(v(&s, "C1"), Value::Number(4.));
+        let doc = s.doc().unwrap();
+        assert_eq!(doc.wb.opening_recalc, !missing);
+        assert!(doc.calc.last_recalc_cells < 10);
+        assert_eq!(doc.wb.sheets[0].spill_ranges.len(), 240);
+        if !missing {
+            assert!(s.poll_open_recalc().unwrap());
+        }
+        s.execute("cell.set", json!({"cell":"A2","input":"9"})).unwrap();
+        while s.poll_open_recalc().unwrap() {
+            std::thread::yield_now();
+        }
+        assert_eq!(v(&s, "B2"), Value::Number(9.));
+        assert_eq!(v(&s, "C1"), Value::Number(18.));
+        s.execute("cell.set", json!({"cell":"A3","input":"30"})).unwrap();
+        assert_eq!(v(&s, "B4"), Value::Number(31.));
+        assert_eq!(v(&s, "C3"), Value::Number(62.));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn staged_open_repairs_partial_cache_before_output() {
+    use gridcraft_core::RangeRef;
+    use gridcraft_model::{Cell, Formula, Workbook};
+    let mut wb = Workbook::new();
+    let sheet = wb.sheet_mut(0).unwrap();
+    sheet.set_value(CellRef::new(0, 0), Value::Number(2.));
+    for row in 0..10_001 {
+        sheet.cells.set(CellRef::new(row, 1), Cell { value: Value::Number(4.), ..Cell::formula(Formula::new("2+2")) });
+    }
+    sheet.cells.set(CellRef::new(0, 1), Cell::formula(Formula::new("A1*2")));
+    let anchor = CellRef::new(0, 2);
+    let range = RangeRef::new(anchor, CellRef::new(1, 2));
+    let mut f = Formula::new("B1:B2*2");
+    f.array = Some(range);
+    sheet.cells.set(anchor, Cell { value: Value::Number(8.), ..Cell::formula(f) });
+    sheet.spill_ranges.insert(anchor, range);
+    sheet.cells.set(CellRef::new(0, 3), Cell { value: Value::Number(99.), ..Cell::formula(Formula::new("C1+C2")) });
+    let bytes = gridcraft_xlsx::write_xlsx(&wb).unwrap();
+    let mut session = Session::new();
+    session.start_import("partial.xlsx".into(), bytes, gridcraft_xlsx::Format::Xlsx).unwrap();
+    while session.poll_import().unwrap().is_none() {
+        std::thread::yield_now();
+    }
+    session.open_interactive(json!({"path":"partial.xlsx"})).unwrap();
+    assert!(session.doc().unwrap().wb.opening_recalc);
+    assert_eq!(v(&session, "B10001"), Value::Number(4.));
+    assert!(session.poll_open_recalc().unwrap());
+    session.execute("cell.set", json!({"cell":"A1","input":"7"})).unwrap();
+    session.finish_open_for_output().unwrap();
+    assert_eq!(v(&session, "B1"), Value::Number(14.));
+    assert_eq!(v(&session, "C2"), Value::Number(8.));
+    assert_eq!(v(&session, "D1"), Value::Number(36.));
+    assert!(session.doc().unwrap().calc.last_recalc_cells < 10);
+    assert!(session.doc().unwrap().is_dirty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn staged_open_reuses_saved_results_and_tracks_early_edits() {
+    use gridcraft_model::{Cell, Formula, Workbook};
+    let mut wb = Workbook::new();
+    let sheet = wb.sheet_mut(0).unwrap();
+    sheet.set_value(CellRef::new(0, 0), Value::Number(2.0));
+    for row in 0..10_001 {
+        let text = if row == 0 { "A1*2" } else { "2+2" };
+        sheet.cells.set(CellRef::new(row, 1), Cell { value: Value::Number(4.0), ..Cell::formula(Formula::new(text)) });
+    }
+    let bytes = gridcraft_xlsx::write_xlsx(&wb).unwrap();
+    for early in [false, true] {
+        let mut session = Session::new();
+        session.start_import("saved.xlsx".into(), bytes.clone(), gridcraft_xlsx::Format::Xlsx).unwrap();
+        while session.poll_import().unwrap().is_none() {
+            std::thread::yield_now();
+        }
+        session.open_interactive(json!({"path":"saved.xlsx"})).unwrap();
+        assert!(session.poll_open_recalc().unwrap());
+        if early {
+            session.execute("cell.set", json!({"cell":"A1","input":"7"})).unwrap();
+        }
+        while session.poll_open_recalc().unwrap() {
+            std::thread::yield_now();
+        }
+        assert_eq!(session.doc().unwrap().is_dirty(), early);
+        if !early {
+            assert_eq!(session.doc().unwrap().calc.last_recalc_cells, 0);
+            session.execute("cell.set", json!({"cell":"A1","input":"7"})).unwrap();
+        }
+        assert_eq!(v(&session, "B1"), Value::Number(14.0));
+        assert!(session.doc().unwrap().calc.last_recalc_cells < 10_000);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn staged_desktop_open_keeps_edits_to_the_previous_workbook() {
     let mut session = s();
     let original = session.doc().unwrap().uid;
     let bytes = gridcraft_xlsx::write_xlsx(&gridcraft_model::Workbook::new()).unwrap();
-    session.start_import("prepared.xlsx".into(), bytes).unwrap();
+    session.start_import("prepared.xlsx".into(), bytes, gridcraft_xlsx::Format::Xlsx).unwrap();
     session.execute("cell.set", json!({"cell":"A1","input":"37"})).unwrap();
     let path = loop {
         if let Some(path) = session.poll_import().unwrap() {

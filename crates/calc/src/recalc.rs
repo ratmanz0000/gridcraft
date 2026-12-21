@@ -34,6 +34,7 @@ mod graph;
 mod parallel;
 mod pass_host;
 mod saved_formulas;
+mod templates;
 
 #[cfg(test)]
 use graph::Intervals;
@@ -49,6 +50,7 @@ pub struct Calc {
     // Set only on a private snapshot. An interrupted graph must never escape
     // into a live workbook or be reused for incremental calculation.
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    compact_open: bool,
     pub graph: Graph,
     rng: u64,
     /// Fixed "now" for deterministic tests; `None` = system clock.
@@ -187,6 +189,7 @@ impl Default for Calc {
             name_charges: HashMap::default(),
             visibility_readers: HashSet::default(),
             cancel: None,
+            compact_open: false,
             iterative: false,
             saved_formulas: HashMap::default(),
         }
@@ -302,13 +305,16 @@ impl Calc {
     fn rebuild_collecting(&mut self, wb: &Workbook, mut record: impl FnMut(Key)) {
         self.saved_formulas.retain(|&key, saved| saved.same_formula(wb, key));
         self.graph = Graph::default();
+        self.graph.compact = self.compact_open;
         self.iterative = wb.calc.iterative;
         let mut circ = Vec::new();
         self.spill_errors.clear();
         let mut names = NameCache::default();
         self.name_charges.clear();
         self.visibility_readers.clear();
+        let linked = wb.preserved.as_ref().is_some_and(|p| p.elements.iter().any(|el| el.slot == "externalReferences"));
         for (si, sheet) in wb.sheets.iter().enumerate() {
+            let mut templates = templates::Templates::default();
             for (i, (c, cell)) in sheet.cells.iter().enumerate() {
                 if i % 256 == 0 && self.cancelled() {
                     return;
@@ -316,7 +322,31 @@ impl Calc {
                 if cell.value == Value::Error(CellError::Spill) {
                     self.spill_errors.insert((si, c));
                 }
-                if let Some((areas, dynamic)) = self.resolve_charged(&mut names, wb, (si, c), cell.formula.as_deref()) {
+                let formula = cell.formula.as_deref();
+                let copied = formula.and_then(|f| templates.lookup((si, c), f));
+                let resolved = copied.or_else(|| self.resolve_charged(&mut names, wb, (si, c), formula));
+                // Keep the file result only for formulas referring to an external
+                // workbook. Local branches still evaluate and ordinary errors survive.
+                if linked
+                    && let Some(f) = &cell.formula
+                    && f.text.contains('[')
+                    && gridcraft_formula::workbook_reference_ordinals(&f.text).any(|(_, n)| n > 0)
+                    && !self.saved_formulas.contains_key(&(si, c))
+                    && let Some(saved) = SavedFormula::capture_external(wb, si, c, cell, resolved.is_none())
+                {
+                    self.saved_formulas.insert((si, c), saved);
+                }
+                if let Some((areas, dynamic)) = resolved {
+                    if !dynamic && let Some(f) = formula {
+                        templates.observe((si, c), f, &areas);
+                    }
+                    // The precedent walker commonly allocates four slots for a
+                    // one- or two-input formula. Release spare capacity before
+                    // adding the next node, without a second pass over the graph.
+                    let mut areas = areas;
+                    if self.compact_open {
+                        areas.shrink_to_fit();
+                    }
                     self.graph.insert_new((si, c), Node { areas, dynamic });
                     record((si, c));
                     if cell.value == Value::Error(CellError::Circ) {
@@ -441,13 +471,48 @@ impl Calc {
     }
 
     /// Calculate on an isolated copy, returning nothing if it became obsolete.
-    pub fn recalc_snapshot(mut wb: Workbook, cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Option<(Workbook, Self)> {
-        let mut calc = Self { cancel: Some(cancel), ..Self::default() };
-        calc.recalc_all(&mut wb);
+    pub fn recalc_snapshot(wb: Workbook, cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Option<(Workbook, Self)> {
+        Self::open_snapshot(wb, cancel, false)
+    }
+
+    /// An intact file cache needs a graph, plus volatile roots and their dependents.
+    pub fn open_snapshot(wb: Workbook, cancel: std::sync::Arc<std::sync::atomic::AtomicBool>, cached: bool) -> Option<(Workbook, Self)> {
+        Self::open_snapshot_with_compaction(wb, cancel, cached, false)
+    }
+
+    /// Prefer smaller precedent lists over allocation speed on a memory-constrained worker.
+    pub fn open_snapshot_with_compaction(
+        wb: Workbook,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        cached: bool,
+        compact_open: bool,
+    ) -> Option<(Workbook, Self)> {
+        Self::open_snapshot_with_changes(wb, cancel, cached, compact_open, &[])
+    }
+
+    /// Repair missing cache entries and edits in one cancellable graph pass.
+    pub fn open_snapshot_with_changes(
+        mut wb: Workbook,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        cached: bool,
+        compact_open: bool,
+        changes: &[Key],
+    ) -> Option<(Workbook, Self)> {
+        let mut calc = Self { cancel: Some(cancel), compact_open, ..Self::default() };
+        if cached {
+            calc.rebuild(&wb);
+            if !calc.cancelled() && (!changes.is_empty() || !calc.graph.dynamic.is_empty()) {
+                calc.cells_changed(&mut wb, changes);
+            }
+            wb.opening_recalc = false;
+        } else {
+            calc.recalc_all(&mut wb);
+        }
         if calc.cancelled() {
             return None;
         }
         calc.cancel = None;
+        calc.compact_open = false;
         Some((wb, calc))
     }
 
@@ -1144,6 +1209,23 @@ pub(crate) mod tests {
     use gridcraft_model::{Cell, Formula, Workbook};
 
     use super::{Calc, HashMap, Host, Intervals, Key, PassHost, index_spills};
+
+    #[test]
+    fn compact_open_keeps_live_dependencies_and_recalculates_missing_results() {
+        let mut wb = Workbook::new();
+        let a = CellRef::new(0, 0);
+        let b = CellRef::new(0, 1);
+        let sheet = wb.sheet_mut(0).unwrap();
+        sheet.set_cell(a, Cell::value(Value::Number(3.0)));
+        sheet.set_cell(b, Cell::formula(Formula::new("=A1*2")));
+        let (wb, _) = Calc::open_snapshot_with_compaction(wb, Default::default(), false, true).unwrap();
+        assert_eq!(wb.sheet(0).unwrap().value(b), Value::Number(6.0));
+        let (mut wb, mut calc) = Calc::open_snapshot_with_compaction(wb, Default::default(), true, true).unwrap();
+        assert_eq!(calc.last_recalc_cells, 0);
+        wb.sheet_mut(0).unwrap().set_cell(a, Cell::value(Value::Number(5.0)));
+        calc.cells_changed(&mut wb, &[(0, a)]);
+        assert_eq!(wb.sheet(0).unwrap().value(b), Value::Number(10.0));
+    }
 
     /// xorshift64 for repeatable pseudo-random cases.
     fn rng(state: &mut u64) -> u64 {

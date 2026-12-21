@@ -207,7 +207,7 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
     let mut win_open = true;
     let mut confirm = false;
     let width = match d.name.as_str() {
-        "formatCells" => 560.0,
+        "formatCells" => (ctx.content_rect().width() - 48.).clamp(260., 580.),
         "about" => 820.0,
         "insertFunction" | "functionArguments" | "commandSearch" | "nameManager" | "manageRules" | "newFormattingRule" | "journal" | "agents"
         | "equation" => 520.0,
@@ -245,7 +245,10 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
             }
             ui.set_min_width(width - 20.0);
             match d.name.as_str() {
-                "formatCells" => format_cells(app, ui, &mut d, &mut confirm),
+                "formatCells" => {
+                    ui.set_width(width);
+                    format_cells(app, ui, &mut d, &mut confirm);
+                }
                 "dataValidation" => data_validation_form(app, ui, &mut d, &mut confirm, &mut open),
                 "advancedFilter" => advanced_filter_form(app, ui, &mut d, &mut confirm, &mut open),
                 "insertFunction" => insert_function(app, ui, &mut d, &mut confirm),
@@ -402,13 +405,18 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
                     }
                 }
                 "saveChanges" => {
-                    ui.label(format!("Do you want to save the changes you made to {}?", d.values.get("title").and_then(Json::as_str).unwrap_or("this workbook")));
+                    let lang = app.ui.language;
+                    let question = match d.values.get("title").and_then(Json::as_str).filter(|s| !s.is_empty()) {
+                        Some(title) => lang.tr_fill("Do you want to save the changes you made to {title}?", &[("title", title)]),
+                        None => lang.tr("Save changes to this workbook?").to_owned(),
+                    };
+                    ui.add(egui::Label::new(question).wrap());
                     let quitting = d.values.get("quit").and_then(Json::as_bool) == Some(true);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         for (label, answer) in
                             [("Don't Save", crate::SaveAnswer::DontSave), ("Cancel", crate::SaveAnswer::Cancel), ("Save", crate::SaveAnswer::Save)]
                         {
-                            if ui.button(label).clicked() && app.answer_save_changes(answer, quitting, ui.ctx()) {
+                            if ui.button(lang.tr(label)).clicked() && app.answer_save_changes(answer, quitting, ui.ctx()) {
                                 open = false;
                             }
                         }
@@ -420,7 +428,7 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
                     for loss in pending.iter().flat_map(|p| p.losses.messages()) {
                         ui.add(egui::Label::new(loss).wrap());
                     }
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         for (label, answer) in [
                             ("Cancel", crate::SaveLossAnswer::Cancel),
                             ("Save Anyway", crate::SaveLossAnswer::Anyway),

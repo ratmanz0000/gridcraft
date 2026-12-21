@@ -67,6 +67,34 @@ pub enum Icon {
     CellStyles,
     Insert,
     Delete,
+    EditRow {
+        insert: bool,
+    },
+    EditColumn {
+        insert: bool,
+    },
+    EditSheet {
+        insert: bool,
+    },
+    RowHeight {
+        auto: bool,
+    },
+    ColumnWidth {
+        auto: bool,
+    },
+    RowVisibility {
+        show: bool,
+    },
+    ColumnVisibility {
+        show: bool,
+    },
+    SheetVisibility {
+        show: bool,
+    },
+    ExportPdf,
+    SheetProtection {
+        remove: bool,
+    },
     Format,
     Sum,
     FillDown,
@@ -295,6 +323,13 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, c: Color32) {
     paint_with(p, rect, icon, c, &Palette::of(&Tokens::get(p.ctx())));
 }
 
+/// Decorative artwork inside a labelled button, sharing its hit area and focus.
+pub(crate) fn button_icon(icon: Icon, side: f32) -> egui::Atom<'static> {
+    egui::Atom::paint(vec2(side, side), move |ui, args| {
+        paint(ui.painter(), args.rect, icon, args.fallback_text_color);
+    })
+}
+
 /// Draws `icon` like [`paint`], with an accent colour: the icon's coloured part when it has one
 /// (the spine and glyph of [`Icon::FnBook`]), otherwise the whole icon. `None` is [`paint`].
 pub fn paint_accent(p: &Painter, rect: Rect, icon: Icon, c: Color32, accent: Option<Color32>) {
@@ -457,6 +492,76 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, c: Color32, pal: &Palette) {
             g.rect(2.0, 8.5, 12.0, 4.5, Some(pal.wash(Cat::Red)), Some(light));
             g.stroke(&[(4.0, 5.2), (9.0, 5.2)], green);
             g.stroke(&[(4.0, 10.7), (9.0, 10.7)], red);
+        }
+        Icon::EditRow { insert } | Icon::EditColumn { insert } | Icon::EditSheet { insert } => {
+            g.rect(1., 2., 11., 11., None, Some(c));
+            if matches!(icon, Icon::EditSheet { .. }) {
+                g.rect(2., 3., 9., 2., Some(blue), None);
+            } else {
+                for n in [4.5, 8.] {
+                    g.stroke(&[(n, 2.), (n, 13.)], light);
+                    g.stroke(&[(1., n + 1.), (12., n + 1.)], light);
+                }
+                let color = if insert { green } else { red };
+                if matches!(icon, Icon::EditRow { .. }) {
+                    g.rect(1., 5.5, 11., 3.5, Some(color), None);
+                } else {
+                    g.rect(4.5, 2., 3.5, 11., Some(color), None);
+                }
+            }
+            g.circle(12., 12., 4., Some(paper), None);
+            g.line(&[(9., 12.), (15., 12.)], if insert { green } else { red }, 1.9);
+            if insert {
+                g.line(&[(12., 9.), (12., 15.)], green, 1.9);
+            }
+        }
+        Icon::RowHeight { auto } | Icon::ColumnWidth { auto } => {
+            let point = |x, y| if matches!(icon, Icon::RowHeight { .. }) { (y, x) } else { (x, y) };
+            for (x, dir) in [(1.5, 1.), (14.5, -1.)] {
+                g.stroke(&[point(x, 2.), point(x, 14.)], c);
+                g.stroke(&[point(x + 3.5 * dir, 5.5), point(x + dir, 8.), point(x + 3.5 * dir, 10.5)], blue);
+            }
+            g.stroke(&[point(3., 8.), point(13., 8.)], blue);
+            if auto {
+                g.circle(12., 4., 3.5, Some(paper), None);
+                g.line(&[(12., 1.), (12., 7.)], green, 1.5);
+                g.line(&[(9., 4.), (15., 4.)], green, 1.5);
+                g.stroke(&[(10., 2.), (14., 6.)], green);
+                g.stroke(&[(10., 6.), (14., 2.)], green);
+            }
+        }
+        Icon::RowVisibility { show } | Icon::ColumnVisibility { show } | Icon::SheetVisibility { show } => {
+            if matches!(icon, Icon::SheetVisibility { .. }) {
+                g.rect(2., 1.5, 12., 13., None, Some(c));
+                g.stroke(&[(2., 4.), (14., 4.)], c);
+            } else {
+                for n in [1., 12.] {
+                    if matches!(icon, Icon::RowVisibility { .. }) {
+                        g.rect(2., n, 12., 3., None, Some(c));
+                    } else {
+                        g.rect(n, 2., 3., 12., None, Some(c));
+                    }
+                }
+            }
+            g.stroke(&[(2., 8.), (5., 5.5), (11., 5.5), (14., 8.), (11., 10.5), (5., 10.5), (2., 8.)], c);
+            g.circle(8., 8., 1.6, Some(blue), None);
+            if !show {
+                g.line(&[(3., 13.), (13., 3.)], red, 1.8);
+            }
+        }
+        Icon::SheetProtection { remove } => {
+            g.stroke(&[(8., 1.), (14., 3.), (13., 10.), (8., 15.), (3., 10.), (2., 3.), (8., 1.)], c);
+            if remove {
+                g.line(&[(3., 13.), (13., 3.)], red, 1.8);
+            } else {
+                g.line(&[(5., 7.), (7., 9.), (11., 5.)], green, 1.8);
+            }
+        }
+        Icon::ExportPdf => {
+            g.stroke(&[(12.5, 14.5), (3., 14.5), (3., 1.5), (9., 1.5), (12.5, 5.), (12.5, 14.5)], c);
+            g.stroke(&[(9., 1.5), (9., 5.), (12.5, 5.)], c);
+            g.rect(1., 7., 14., 5., Some(red), None);
+            g.text(8., 9.5, "PDF", 5.5, paper, (true, false));
         }
         Icon::Insert | Icon::Delete | Icon::Format => {
             g.rect(2.0, 3.0, 12.0, 10.0, Some(paper), Some(light));

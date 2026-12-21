@@ -62,6 +62,19 @@ pub fn submit() -> Submit {
     })
 }
 
+/// Windows per-user printing preferences. The driver owns the dialog.
+#[cfg(windows)]
+pub(super) fn preferences(queue: &str) -> std::io::Result<()> {
+    use std::process::Command;
+    if queue.trim().is_empty() || queue.starts_with(['/', '-']) || queue.contains('"') || queue.chars().any(char::is_control) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let root = crate::opener::windows_dir(std::env::var("SystemRoot").ok().as_deref(), std::env::var("windir").ok().as_deref());
+    let system = std::path::Path::new(&root).join("System32");
+    Command::new(system.join("rundll32.exe")).current_dir(&system).arg(system.join("printui.dll,PrintUIEntry")).args(["/e", "/n", queue]).spawn()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

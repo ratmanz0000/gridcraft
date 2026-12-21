@@ -160,6 +160,33 @@ pub enum CfValueKind {
     Formula(String),
 }
 
+/// Additional settings of a SpreadsheetML 2010 data bar, carried with the rule
+/// so sorting rules and moving their ranges cannot detach the settings.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BarOptions {
+    pub min_length: Option<u8>,
+    pub max_length: Option<u8>,
+    pub auto_min: bool,
+    pub auto_max: bool,
+    pub border: bool,
+    pub direction: Option<String>,
+    pub axis: Option<String>,
+    pub same_negative: bool,
+    pub same_border: bool,
+    pub fill: Option<Color>,
+    pub outline: Option<Color>,
+    pub negative: Option<Color>,
+    pub negative_outline: Option<Color>,
+    pub axis_color: Option<Color>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct IconOptions {
+    pub icons: Vec<(String, u32)>,
+    pub strict: Vec<bool>,
+    pub percent: Option<bool>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum CfRule {
     /// Cell value compared with one or two formulas.
@@ -230,6 +257,8 @@ pub enum CfRule {
         stops: Vec<(CfValueKind, Color)>,
     },
     DataBar {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extended: Option<Box<BarOptions>>,
         min: CfValueKind,
         max: CfValueKind,
         color: Color,
@@ -238,6 +267,8 @@ pub enum CfRule {
     },
     /// Icon set name (`3Arrows`, `3TrafficLights1`, `4Rating`, `5Quarters`…).
     IconSet {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extended: Option<Box<IconOptions>>,
         set: String,
         thresholds: Vec<CfValueKind>,
         reverse: bool,

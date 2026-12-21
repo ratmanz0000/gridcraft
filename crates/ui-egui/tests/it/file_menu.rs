@@ -1246,7 +1246,12 @@ fn an_autosave_hold_ends_with_its_notice() {
     exclude(&mut h, true);
     assert!(until(&mut h, held), "a later hold is said again");
     // Turning AutoSave off ends the hold, but not a notice about something else.
-    let other = gridcraft_ui_egui::Notice { text: "Macros were kept.".into(), kind: gridcraft_ui_egui::NoticeKind::Info, action: None };
+    let other = gridcraft_ui_egui::Notice {
+        details: Default::default(),
+        text: "Macros were kept.".into(),
+        kind: gridcraft_ui_egui::NoticeKind::Info,
+        action: None,
+    };
     h.state_mut().notice = Some(other.clone());
     h.state_mut().ui.autosave = false;
     h.run_steps(2);

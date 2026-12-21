@@ -283,6 +283,22 @@ pub(super) fn menu_items(app: &mut SheetApp, ui: &mut Ui, items: &[(&str, &str, 
         let lang = app.ui.language;
         use crate::icons::Icon;
         let icon = match *id {
+            "dialog:insertCells" => Some(Icon::Insert),
+            "dialog:deleteCells" => Some(Icon::Delete),
+            "home.insertRows" | "home.deleteRows" => Some(Icon::EditRow { insert: *id == "home.insertRows" }),
+            "home.insertColumns" | "home.deleteColumns" => Some(Icon::EditColumn { insert: *id == "home.insertColumns" }),
+            "home.insertSheet" | "home.deleteSheet" => Some(Icon::EditSheet { insert: *id == "home.insertSheet" }),
+            "dialog:rowHeight" | "home.autofitRowHeight" => Some(Icon::RowHeight { auto: *id == "home.autofitRowHeight" }),
+            "dialog:columnWidth" | "home.autofitColumnWidth" => Some(Icon::ColumnWidth { auto: *id == "home.autofitColumnWidth" }),
+            "dialog:defaultWidth" => Some(Icon::Gridlines),
+            "home.hideRows" | "home.unhideRows" => Some(Icon::RowVisibility { show: *id == "home.unhideRows" }),
+            "home.hideColumns" | "home.unhideColumns" => Some(Icon::ColumnVisibility { show: *id == "home.unhideColumns" }),
+            "sheet.hide" | "sheet.unhide" => Some(Icon::SheetVisibility { show: *id == "sheet.unhide" }),
+            "dialog:renameSheet" => Some(Icon::Pen),
+            "dialog:moveSheet" => Some(Icon::Copy),
+            "dialog:protectSheet" => Some(Icon::SheetProtection { remove: app.active_sheet_protected() }),
+            "home.lockCell" => Some(Icon::Lock),
+            "dialog:formatCells" => Some(Icon::Format),
             "data.sortAscending" => Some(Icon::SortAsc),
             "data.sortDescending" => Some(Icon::SortDesc),
             "dialog:sort" => Some(Icon::SortFilter),
@@ -292,18 +308,10 @@ pub(super) fn menu_items(app: &mut SheetApp, ui: &mut Ui, items: &[(&str, &str, 
             _ => None,
         };
         let response = if let Some(icon) = icon {
-            // Reserve space inside the button so its icon shares the click target and keyboard focus.
-            let color = Tokens::get(ui.ctx()).text;
             let font = egui::TextStyle::Button.resolve(ui.style());
             let side = ui.spacing().icon_width.max(font.size);
-            let mut job = egui::text::LayoutJob::simple_singleline(lang.tr(label).to_owned(), font, color);
-            if let Some(section) = job.sections.first_mut() {
-                section.leading_space = side + ui.spacing().item_spacing.x;
-            }
-            let response = ui.add(egui::Button::new(job).frame_when_inactive(false).min_size(vec2(220.0, (side + 6.0).max(22.0))));
-            let center = pos2(response.rect.left() + ui.spacing().button_padding.x + side * 0.5, response.rect.center().y);
-            crate::icons::paint(ui.painter(), Rect::from_center_size(center, vec2(side, side)), icon, color);
-            response
+            let button = egui::Button::new((crate::icons::button_icon(icon, side), lang.tr(label)));
+            ui.add(button.frame_when_inactive(false).min_size(vec2(220.0, (side + 6.0).max(24.0))))
         } else {
             ui.add(egui::Button::new(lang.tr(label)).frame_when_inactive(false).min_size(vec2(220.0, 22.0)))
         };

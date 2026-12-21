@@ -17,7 +17,7 @@ use gridcraft_model::{
 };
 
 use crate::IoError;
-use crate::fmla::{from_file, mentions_dummy_function, unwrap_google_sheets};
+use crate::fmla::{from_file, from_file_checked, mentions_dummy_function, unwrap_google_sheets};
 use crate::package::{Rel, craft_error};
 use crate::read::Ctx;
 use crate::styles::read_color;
@@ -51,11 +51,16 @@ struct LinkBudget {
 #[derive(Default)]
 struct RowState {
     formula_count: usize,
+    scalar_samples: HashMap<u32, String>,
     shared: HashMap<u32, Shared>,
     /// Skip the fallback scan for sheets with no candidate formula left after unwrapping.
     may_keep_google_sheets_fallbacks: bool,
-    /// Dynamic-array spill ranges and legacy array ranges: cached values inside them (other than
-    /// the anchor) are not stored, so the formula can fill them again.
+    /// Interactive opening keeps cached children out of the editable cell store.
+    keep_array_cache: bool,
+    suspect_cache: bool,
+    /// Ordered sheets need only the ranges that can still own the current row.
+    active_arrays: Vec<RangeRef>,
+    active_row: u32,
     dynamic: Vec<RangeRef>,
     /// Cells inside the ranges above, for a cap before a pathological sheet proves it itself.
     dynamic_cells: u64,
@@ -90,10 +95,23 @@ fn dynamic_range(st: &mut RowState, pos: CellRef) -> Option<RangeRef> {
     if st.dynamic_checks > MAX_DYNAMIC_CHECKS || st.dynamic.is_empty() {
         return None;
     }
-    let ranges = st.dynamic.len();
-    let hit = st.dynamic.iter().find(|r| r.contains(pos) && r.start != pos).copied();
+    let candidates = if st.keep_array_cache && !st.suspect_cache {
+        retire_arrays(st, pos.row);
+        &st.active_arrays
+    } else {
+        &st.dynamic
+    };
+    let ranges = candidates.len();
+    let hit = candidates.iter().find(|r| r.contains(pos) && r.start != pos).copied();
     st.dynamic_checks = st.dynamic_checks.saturating_add(ranges as u64);
     hit
+}
+
+fn retire_arrays(st: &mut RowState, row: u32) {
+    if row != st.active_row {
+        st.active_arrays.retain(|r| r.end.row >= row);
+        st.active_row = row;
+    }
 }
 
 /// Records a dynamic-array range, so its cells outside the anchor import as empty and the
@@ -101,7 +119,14 @@ fn dynamic_range(st: &mut RowState, pos: CellRef) -> Option<RangeRef> {
 /// the same record) are recorded once, and count and area are capped: every later cell inside
 /// known range territory pays a scan proportional to what is recorded here.
 fn push_dynamic(st: &mut RowState, range: RangeRef) {
-    if st.dynamic.contains(&range) {
+    if st.keep_array_cache && !st.suspect_cache {
+        retire_arrays(st, range.start.row);
+        st.dynamic_checks = st.dynamic_checks.saturating_add(st.active_arrays.len() as u64);
+        if st.dynamic_checks > MAX_DYNAMIC_CHECKS || st.active_arrays.iter().any(|r| r.intersects(&range)) {
+            st.suspect_cache = true;
+        }
+    }
+    if (!st.keep_array_cache || st.suspect_cache) && st.dynamic.contains(&range) {
         return;
     }
     let cells = range.count();
@@ -109,6 +134,9 @@ fn push_dynamic(st: &mut RowState, range: RangeRef) {
         return;
     }
     st.dynamic_cells = st.dynamic_cells.saturating_add(cells);
+    if st.keep_array_cache && !st.suspect_cache {
+        st.active_arrays.push(range);
+    }
     st.dynamic.push(range);
 }
 
@@ -123,6 +151,7 @@ fn forget_dynamic(st: &mut RowState, pos: CellRef) {
     st.dynamic_checks = st.dynamic_checks.saturating_add(st.dynamic.len() as u64);
     if let Some(i) = st.dynamic.iter().rposition(|r| r.start == pos) {
         st.dynamic.remove(i);
+        st.active_arrays.retain(|r| r.start != pos);
     }
 }
 
@@ -223,15 +252,46 @@ fn map_craft_error(e: craft_xlsx::CellError) -> CellError {
     }
 }
 
+/// A row needs no package access. Keep its workbook-wide charges and warnings
+/// provisional until the part reader reports dropped cells and XML damage.
+struct RowCtx<'a> {
+    sst: &'a [Option<Arc<str>>],
+    long_strings: &'a std::collections::HashSet<usize>,
+    xf_map: &'a [gridcraft_model::StyleId],
+    date_system: DateSystem,
+    cell_pictures: &'a [Option<Arc<gridcraft_model::CellPicture>>],
+    known_function: Option<&'a dyn Fn(&str) -> bool>,
+    functions: crate::FunctionInfo,
+    python: &'a mut crate::python_part::ScriptsIn,
+    shared_formula_bytes: u64,
+    legacy_formulas: Vec<CellRef>,
+    report: crate::ReadReport,
+}
+
+impl RowCtx<'_> {
+    fn style(&self, xf: Option<u32>) -> gridcraft_model::StyleId {
+        xf.and_then(|i| self.xf_map.get(i as usize).copied()).unwrap_or_default()
+    }
+
+    fn warn(&mut self, msg: impl Into<String>) {
+        self.report.warn(msg);
+    }
+}
+
 /// Reads the sheet part `part`, with the VML shape numbers of the form controls read into the
 /// model (pass-through keeps the other controls).
-pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, crate::controls::ReadControls), IoError> {
+pub(crate) fn read_sheet(
+    cx: &mut Ctx<'_>,
+    part: &str,
+    name: &str,
+    profile: &mut crate::open_profile::Profile,
+) -> Result<(Sheet, crate::controls::ReadControls), IoError> {
     if !cx.pkg.has(part) {
         return Err(IoError::Format(format!("missing part {part}")));
     }
     let rels = cx.pkg.rels(part)?;
     let mut sheet = Sheet::new(name);
-    let mut st = RowState::default();
+    let mut st = RowState { keep_array_cache: cx.keep_array_cache, formula_count: cx.formula_count, ..RowState::default() };
     let entry = CraftSheetEntry {
         name: name.to_string(),
         sheet_id: 0,
@@ -241,47 +301,79 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, cr
         part: Some(part.to_string()),
     };
     let prev_warnings = cx.pkg.craft_mut().warnings().len();
-    let mut remaining_cells = MAX_CELLS.saturating_sub(cx.cells);
-    let mut rows = Vec::new();
+    let mut used = cx.cells;
+    let checkpoint = cx.python.checkpoint();
+    let mut rows = RowCtx {
+        sst: &cx.sst,
+        long_strings: &cx.long_strings,
+        xf_map: &cx.xf_map,
+        date_system: cx.date_system,
+        cell_pictures: &cx.cell_pictures,
+        known_function: cx.known_function,
+        functions: cx.functions,
+        python: &mut cx.python,
+        shared_formula_bytes: cx.shared_formula_bytes,
+        legacy_formulas: Vec::new(),
+        report: crate::ReadReport::default(),
+    };
+    profile.mark("relationships");
+    let mut model = std::time::Duration::ZERO;
     let sheet_part = cx
         .pkg
         .craft_mut()
         .sheet(&entry, |row| {
-            let n = row.cells.len() as u64;
-            if n > remaining_cells {
+            if !charge(&mut used, row.cells.len() as u64, MAX_CELLS) {
                 return Err(craft_xlsx::Error::TooLarge(format!("the workbook has more than {MAX_CELLS} cells")));
             }
-            remaining_cells -= n;
-            rows.push(row);
+            let start = profile.row_start();
+            read_craft_row(&mut rows, &mut sheet, &mut st, &row);
+            if let Some(start) = start {
+                model += start.elapsed();
+            }
             Ok(())
         })
+        .inspect_err(|_| rows.python.restore(checkpoint))
         .map_err(|e| match e {
             craft_xlsx::Error::TooLarge(m) if m.contains("XML") || m.contains("node") || m.contains("nested") => {
                 IoError::Format(format!("sheet \"{name}\" is damaged ({m})"))
             }
             other => craft_error(other),
         })?;
-    let total_cells: u64 = rows.iter().map(|r| r.cells.len() as u64).sum();
+    let total_cells = used - cx.cells;
+    profile.rows(total_cells, model);
     if sheet_part.dropped_cells > 0 && sheet_part.dropped_cells.saturating_add(total_cells) > crate::xml::MAX_XML_NODES as u64 {
+        rows.python.restore(checkpoint);
         cx.warn(format!("sheet \"{name}\" is damaged: more than {} cells", crate::xml::MAX_XML_NODES));
         return Ok((Sheet::new(name), Default::default()));
     }
     let too_many_merges = sheet_part.merges.len() > crate::xml::MAX_XML_NODES;
     if too_many_merges {
-        cx.warn(format!("sheet \"{name}\" is damaged: more than {} merge cells", crate::xml::MAX_XML_NODES));
+        cx.report.warn(format!("sheet \"{name}\" is damaged: more than {} merge cells", crate::xml::MAX_XML_NODES));
     }
-    for row in &rows {
-        read_craft_row(cx, &mut sheet, &mut st, row).map_err(craft_error)?;
+    cx.cells = used;
+    cx.formula_count = st.formula_count;
+    cx.shared_formula_bytes = rows.shared_formula_bytes;
+    if cx.legacy_formulas.is_empty() {
+        cx.legacy_formulas = rows.legacy_formulas;
+    } else {
+        cx.legacy_formulas.extend(rows.legacy_formulas);
+    }
+    for warning in rows.report.warnings {
+        cx.report.warn(warning);
     }
     charge_cells(cx, sheet_part.dropped_cells)?;
     let new_warnings: Vec<String> = cx.pkg.craft_mut().warnings().get(prev_warnings..).unwrap_or_default().to_vec();
     for w in new_warnings {
         cx.warn(w);
     }
+    if st.keep_array_cache && !st.dynamic.is_empty() && (st.suspect_cache || st.dynamic_checks > MAX_DYNAMIC_CHECKS) {
+        cx.report.needs_calculation = true;
+    }
     settle_python_spills_past_budget(&st, &mut sheet);
     warn_row_state(cx, name, &st);
 
     apply_craft_sheet_part(cx, &sheet_part, &rels, name, too_many_merges, &mut sheet)?;
+    profile.mark("features");
     let root = from_craft_el(&sheet_part.root);
     let read_controls = read_form_controls(cx, &root, &rels, &mut sheet);
     read_sheet_notes_and_tables(cx, &sheet_part, &rels, &mut sheet)?;
@@ -831,7 +923,7 @@ fn charge_cells(cx: &mut Ctx<'_>, n: u64) -> Result<(), IoError> {
     Ok(())
 }
 
-fn read_craft_row(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, row: &CraftRow) -> Result<(), craft_xlsx::Error> {
+fn read_craft_row(cx: &mut RowCtx<'_>, sheet: &mut Sheet, st: &mut RowState, row: &CraftRow) {
     let r = row.index;
     let mut info = LineInfo::default();
     if let Some(ht) = row.height {
@@ -865,7 +957,6 @@ fn read_craft_row(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, row: &
         st.seen_words = 0;
     }
     for c in &row.cells {
-        charge_cells(cx, 1).map_err(|e| craft_xlsx::Error::TooLarge(e.to_string()))?;
         let pos = CellRef::new(c.at.row, c.at.col);
         // Every cell is placed where its address says. A cell of this row element's own row at a
         // column held already, by this element or by an element for the same row right before it,
@@ -900,6 +991,9 @@ fn read_craft_row(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, row: &
             // its address says, as it always has been, and said.
             st.elsewhere = st.elsewhere.saturating_add(1);
         }
+        if !past && st.keep_array_cache {
+            st.suspect_cache = true;
+        }
         if past {
             st.furthest = Some(pos);
         }
@@ -910,10 +1004,9 @@ fn read_craft_row(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, row: &
     if let Some(m) = rightmost {
         st.seen_words = st.seen_words.max(((m / 64) as usize).saturating_add(1));
     }
-    Ok(())
 }
 
-fn read_craft_cell(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, c: &craft_xlsx::Cell, pos: CellRef) {
+fn read_craft_cell(cx: &mut RowCtx<'_>, sheet: &mut Sheet, st: &mut RowState, c: &craft_xlsx::Cell, pos: CellRef) {
     let style = cx.style((c.style != 0).then_some(c.style));
     // Text longer than Excel allows is kept whole, since cutting it would lose the user's data at
     // the next save; it is counted for the warning as the cell is read (see below).
@@ -976,9 +1069,10 @@ fn read_craft_cell(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, c: &c
     }
     let dynamic = c.cell_metadata.is_some();
     st.shared_copy_refused = false;
-    let formula = c.formula.as_ref().and_then(|f| read_craft_formula(cx, st, f, pos, dynamic));
+    let mut scalar = false;
+    let formula = c.formula.as_ref().and_then(|f| read_craft_formula(cx, st, f, pos, dynamic, &mut scalar));
     let py = match (&formula, &c.formula) {
-        (Some(fm), Some(f)) => crate::python_part::cell_code(&mut cx.python, fm, &f.text),
+        (Some(fm), Some(f)) => crate::python_part::cell_code(cx.python, fm, &f.text),
         _ => crate::python_part::PyFormula::Not,
     };
     let (formula, py) = match py {
@@ -993,7 +1087,7 @@ fn read_craft_cell(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, c: &c
         record_python_spill(st, sheet, pos);
     }
     // The legacy pass parses deferred formulas once names and tables are known.
-    if formula.as_ref().is_some_and(|f| !f.dynamic && f.array.is_none() && (f.expr.is_some() || st.formula_count >= 10_000)) {
+    if !scalar && formula.as_ref().is_some_and(|f| !f.dynamic && f.array.is_none() && (f.expr.is_some() || st.formula_count >= 10_000)) {
         cx.legacy_formulas.push(pos);
     }
     let spilled_from = if formula.is_none() && py.is_none() && !st.shared_copy_refused { dynamic_range(st, pos) } else { None };
@@ -1011,10 +1105,33 @@ fn read_craft_cell(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, c: &c
             Value::Empty
         }
         Some(_) if python_anchor => value,
+        Some(r) if st.keep_array_cache && !st.suspect_cache && sheet.spill_ranges.get(&r.start) == Some(&r) => {
+            if !value.is_empty() {
+                if long && matches!(value, Value::Text(_)) {
+                    st.long = st.long.saturating_add(1);
+                }
+                sheet.spill.insert(pos, value);
+            }
+            Value::Empty
+        }
         Some(_) => Value::Empty,
         None => value,
     };
-    if dynamic
+    if st.keep_array_cache
+        && let Some(f) = formula.as_ref()
+        && (f.dynamic || f.array.is_some())
+    {
+        if let Some(r) = c.formula.as_ref().and_then(|fm| fm.range).map(to_range_ref)
+            && r.start == pos
+            && (r.is_single() || st.dynamic.last() == Some(&r))
+        {
+            if !r.is_single() || f.dynamic {
+                sheet.spill_ranges.insert(pos, r);
+            }
+        } else {
+            st.suspect_cache = true;
+        }
+    } else if dynamic
         && formula.as_ref().is_some_and(|f| f.array.is_none())
         && let Some(r) = st.dynamic.last().filter(|r| r.start == pos)
     {
@@ -1040,22 +1157,107 @@ fn read_craft_cell(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, c: &c
     sheet.cells.set(pos, Cell { value, formula: formula.map(Arc::new), style, py });
 }
 
-fn read_craft_formula(cx: &mut Ctx<'_>, st: &mut RowState, f: &CraftFormula, pos: CellRef, dynamic: bool) -> Option<Formula> {
+// Reuse a canonical scalar formula's classification only when the two texts
+// differ in valid row numbers of standalone A1 operands. No substitutions in
+// literals, sheet names, ranges, exponents or function names.
+fn same_scalar_pattern(sample: &str, text: &str) -> bool {
+    if sample == text {
+        return true;
+    }
+    let (a, b) = (sample.as_bytes(), text.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        // A quoted sheet (including an external workbook) or literal must
+        // match byte-for-byte. Doubled quotes start another adjacent chunk.
+        // Only the already parsed, canonical sample defines token boundaries.
+        if matches!(a[i], b'\'' | b'"') {
+            let Some(end) = a[i + 1..].iter().position(|&c| c == a[i]) else { return false };
+            let next = i + end + 2;
+            if a[i..next] != b[i..next] {
+                return false;
+            }
+            i = next;
+            continue;
+        }
+        if a[i] == b'[' {
+            // Numeric external workbook IDs only, never structured references.
+            let Some(end) = a[i + 1..].iter().position(|&c| c == b']') else { return false };
+            let next = i + end + 2;
+            if end == 0 || !a[i + 1..next - 1].iter().all(u8::is_ascii_digit) || a[i..next] != b[i..next] {
+                return false;
+            }
+            i = next;
+            continue;
+        }
+        if a[i] == b[i] {
+            i += 1;
+            continue;
+        }
+        if !a[i].is_ascii_digit() {
+            return false;
+        }
+        let mut start = i;
+        while start > 0 && a[start - 1].is_ascii_digit() {
+            start -= 1;
+        }
+        let mut col = start;
+        while col > 0 && a[col - 1].is_ascii_uppercase() {
+            col -= 1;
+        }
+        if start == col || (col > 0 && !b"!(,+-*/^&=<>".contains(&a[col - 1])) || b[start] == b'0' {
+            return false;
+        }
+        let mut row = 0u32;
+        while i < a.len() && a[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start || (i < a.len() && !b"),+-*/^&=<>%".contains(&a[i])) {
+            return false;
+        }
+        for &digit in &b[start..i] {
+            if !digit.is_ascii_digit() {
+                return false;
+            }
+            row = row * 10 + u32::from(digit - b'0');
+            if row > MAX_ROWS {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn read_craft_formula(cx: &mut RowCtx<'_>, st: &mut RowState, f: &CraftFormula, pos: CellRef, dynamic: bool, scalar: &mut bool) -> Option<Formula> {
     let mut unwrapped = false;
-    let fm = read_craft_formula_text(cx, st, f, pos, dynamic, &mut unwrapped)?;
+    let check = (!dynamic && matches!(f.kind, CraftFormulaKind::Normal)).then_some(cx.functions);
+    let raw = f.text.trim();
+    let repeated = check.is_some() && st.formula_count >= 10_000 && raw.len() <= 512;
+    if repeated && st.scalar_samples.get(&pos.col).is_some_and(|sample| same_scalar_pattern(sample, raw)) {
+        *scalar = true;
+        return Some(Formula { text: raw.to_owned(), expr: None, array: None, dynamic: false });
+    }
+    let (model, simple) = from_file_checked(raw, check);
+    if repeated && simple && model == raw {
+        st.scalar_samples.insert(pos.col, model.clone());
+    }
+    *scalar = simple;
+    let fm = read_craft_formula_text(cx, st, f, pos, dynamic, &mut unwrapped, model)?;
     let dynamic = dynamic || unwrapped;
     Some(Formula { dynamic, ..fm })
 }
 
 fn read_craft_formula_text(
-    cx: &mut Ctx<'_>,
+    cx: &mut RowCtx<'_>,
     st: &mut RowState,
     f: &CraftFormula,
     pos: CellRef,
     dynamic: bool,
     unwrapped: &mut bool,
+    mut model: String,
 ) -> Option<Formula> {
-    let mut model = from_file(f.text.trim());
     if let Some(known) = cx.known_function
         && mentions_dummy_function(&model)
     {
@@ -1311,6 +1513,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn copied_scalar_only_accepts_valid_standalone_reference_changes() {
+        let sample = "IF(A11=0,0,VLOOKUP(A11,$A$1:$B$100000,2,0)*3)";
+        assert!(same_scalar_pattern(sample, &sample.replace("A11", "A42")));
+        for changed in [sample.replace("*3", "*4"), sample.replace("A11", "A01"), sample.replace("$B$1", "$B$2"), sample.replace("=0", ">0")] {
+            assert!(!same_scalar_pattern(sample, &changed));
+        }
+        assert!(!same_scalar_pattern("A1000000", "A1048577"));
+        assert!(!same_scalar_pattern("1E12", "1E13"));
+        assert!(!same_scalar_pattern("A11+1", "A11-1"));
+    }
+
+    #[test]
+    fn copied_scalar_keeps_qualifiers_literals_and_lookup_ranges_exact() {
+        let sample = "VLOOKUP(A11,Catalog!$A$2:$C$10001,2,FALSE)";
+        assert!(same_scalar_pattern(sample, &sample.replace("A11", "A12")));
+        assert!(!same_scalar_pattern(sample, &sample.replace("10001", "10002")));
+        let linked = "IF(D11>'[1]Rates'!$B$2,C11*'[1]Rates'!$A$2,0)";
+        assert!(same_scalar_pattern(linked, &linked.replace("11", "12")));
+        assert!(!same_scalar_pattern(linked, &linked.replace("[1]", "[2]")));
+        let named = r#"IF('Итог''и (A11)'!B11="(A11)",[1]Data!C11,0)"#;
+        assert!(same_scalar_pattern(named, &named.replace("B11", "B12").replace("C11", "C12")));
+        assert!(!same_scalar_pattern(named, &named.replacen("A11", "A12", 1)));
+        assert!(!same_scalar_pattern(named, &named.replace("=\"(A11)", "=\"(A12)")));
+        assert!(!same_scalar_pattern(named, &named.replace("[1]", "[2]")));
+    }
+
+    #[test]
     fn custom_paper_dimensions_take_precedence_over_the_id() {
         let mut sheet = Sheet::new("S");
         let mut print = craft_xlsx::Print {
@@ -1389,6 +1618,7 @@ mod tests {
 
     fn ctx(pkg: crate::package::Package<'_>) -> Ctx<'_> {
         Ctx {
+            keep_array_cache: false,
             pkg,
             report: Default::default(),
             sst: vec![],
@@ -1408,11 +1638,13 @@ mod tests {
             sheet_exts: vec![],
             sheet_exts_dropped: vec![],
             known_function: None,
+            functions: crate::FunctionInfo::default(),
             google_sheets_fallbacks: Default::default(),
             python: Default::default(),
             chart_parts: vec![],
             cells: 0,
             shared_formula_bytes: 0,
+            formula_count: 0,
             legacy_formulas: vec![],
             pivot_charts: vec![],
             chart_budget: crate::chart::ChartReadBudget::new(),
@@ -1426,9 +1658,9 @@ mod tests {
         let pkg = crate::package::Package::open(&bytes).unwrap();
         let mut cx = ctx(pkg);
         cx.cells = MAX_CELLS - 2;
-        let (sheet, _) = read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data").unwrap();
+        let (sheet, _) = read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data", &mut Default::default()).unwrap();
         assert_eq!(sheet.cells.len(), 2);
-        assert!(matches!(read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data"), Err(IoError::TooLarge(_))));
+        assert!(matches!(read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data", &mut Default::default()), Err(IoError::TooLarge(_))));
     }
 
     /// #2159: the cells of a row dropped for its row number still count against the cap, so a
@@ -1439,11 +1671,11 @@ mod tests {
         let bytes = crate::tests::minimal(rows, &[], "", "");
         let pkg = crate::package::Package::open(&bytes).unwrap();
         let mut cx = ctx(pkg);
-        let (sheet, _) = read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data").unwrap();
+        let (sheet, _) = read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data", &mut Default::default()).unwrap();
         assert!(sheet.cells.is_empty(), "both rows are dropped");
         assert_eq!(cx.cells, 3);
         cx.cells = MAX_CELLS - 2;
-        assert!(matches!(read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data"), Err(IoError::TooLarge(_))));
+        assert!(matches!(read_sheet(&mut cx, "xl/worksheets/sheet1.xml", "Data", &mut Default::default()), Err(IoError::TooLarge(_))));
     }
 
     #[test]

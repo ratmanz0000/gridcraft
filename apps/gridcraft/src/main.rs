@@ -49,6 +49,8 @@ use serde_json::json;
 struct App {
     app: SheetApp,
     windows: DocWindows,
+    /// Only the initial, untouched placeholder may be covered during import.
+    startup_import: Option<String>,
     #[cfg(target_os = "macos")]
     menu: Option<native_menu::NativeMenu>,
     #[cfg(target_os = "macos")]
@@ -92,6 +94,30 @@ impl eframe::App for App {
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         gridcraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
+        if let Some(name) = &self.startup_import
+            && self.app.session.importing_workbook()
+            && self.app.session.documents().len() == 1
+            && self.app.session.active().is_some_and(|d| d.path.is_none() && !d.is_dirty())
+            && self.app.dialog.is_none()
+            && self.app.message.is_none()
+            && matches!(self.app.session.mode, gridcraft_engine::Mode::Ready)
+        {
+            let opening = self.app.ui.language.tr("Opening workbook…");
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(format!("{opening} {name}")));
+            ui.vertical_centered(|ui| {
+                ui.add_space((ui.available_height() * 0.5 - 52.).max(0.));
+                ui.spinner();
+                ui.heading(opening);
+                ui.label(name.as_str());
+                if let Some((phase, seconds)) = self.app.session.import_status() {
+                    let label = self.app.ui.language.tr(phase);
+                    ui.label(format!("{label}  {}:{:02}", seconds / 60, seconds % 60));
+                }
+            });
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
+            return;
+        }
+        self.startup_import = None;
         let windows = &mut self.windows;
         self.app.with_agent_input(|app| windows.show(app, ui));
     }
@@ -308,6 +334,8 @@ fn services() -> Services {
         })),
         open_url: Some(Box::new(|url: &str| open_with_system(url))),
         printers: Some(print::discover()),
+        #[cfg(windows)]
+        printer_preferences: Some(print::preferences),
         print_native: Some(print::submit()),
         ..Default::default()
     }
@@ -661,6 +689,7 @@ fn main() -> eframe::Result<()> {
                 && watch.previous_unclean()
             {
                 app.notice = Some(gridcraft_ui_egui::Notice {
+                    details: Default::default(),
                     text: "The last GridCraft Nightly session did not finish cleanly. Your saved workbooks are as you left them; only unsaved changes are affected.".into(),
                     kind: gridcraft_ui_egui::NoticeKind::Warning,
                     action: None,
@@ -680,6 +709,12 @@ fn main() -> eframe::Result<()> {
     for f in &files {
         app.open_path(f);
     }
+    let startup_import = match files.as_slice() {
+        [path] if sample.is_none() && app.session.importing_workbook() => {
+            std::path::Path::new(path).file_name().map(|name| name.to_string_lossy().into_owned())
+        }
+        _ => None,
+    };
     // Linux/BSD: Excel's layout — no window-manager title bar above ours; our title bar carries the
     // window controls. `GRIDCRAFT_SYSTEM_TITLEBAR=1` keeps the system frame.
     app.window_controls = cfg!(not(any(target_os = "macos", target_os = "windows"))) && std::env::var_os("GRIDCRAFT_SYSTEM_TITLEBAR").is_none();
@@ -751,6 +786,7 @@ fn main() -> eframe::Result<()> {
                 Ok(Box::new(App {
                     app,
                     windows,
+                    startup_import: startup_import.clone(),
                     #[cfg(target_os = "macos")]
                     menu: None,
                     #[cfg(target_os = "macos")]

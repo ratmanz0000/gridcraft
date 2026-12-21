@@ -130,6 +130,7 @@ fn cf_rule(cx: &Ctx<'_>, r: &El, ty: &str, formulas: Vec<String>, style: Box<Sty
             let db = r.child("dataBar")?;
             let v = cfvos(db);
             CfRule::DataBar {
+                extended: None,
                 min: v.first().cloned().unwrap_or(CfValueKind::Min),
                 max: v.get(1).cloned().unwrap_or(CfValueKind::Max),
                 color: db.child("color").map(|c| read_color(c, &cx.palette)).unwrap_or_default(),
@@ -140,6 +141,7 @@ fn cf_rule(cx: &Ctx<'_>, r: &El, ty: &str, formulas: Vec<String>, style: Box<Sty
         "iconSet" => {
             let is = r.child("iconSet")?;
             CfRule::IconSet {
+                extended: None,
                 set: is.attr("iconSet").unwrap_or("3TrafficLights1").to_string(),
                 thresholds: cfvos(is),
                 reverse: is.flag("reverse", false),
@@ -153,11 +155,65 @@ fn cf_rule(cx: &Ctx<'_>, r: &El, ty: &str, formulas: Vec<String>, style: Box<Sty
 /// `x14:conditionalFormattings` (MS-XLSX 2.4.6): rules kept out of the main section, such as
 /// those whose formulas refer to other sheets in the one LibreOffice-saved file seen. They carry
 /// `xm:f` formulas, an inline `x14:dxf` and priorities shared with the main-section rules.
-/// Read: cellIs, expression, (not)containsBlanks, (not)containsErrors, duplicate/unique values,
-/// top10, aboveAverage and timePeriod. The x14 extension a main-section data bar links to by
-/// `x14:id` adds no rule, only that bar's solid fill (its other settings are skipped with a
-/// warning). Skipped with a warning (and so lost on save): other data bars, icon sets, colour
-/// scales and the text rules containsText, notContainsText, beginsWith and endsWith.
+fn extended_visual(cx: &mut Ctx<'_>, r: &El, rule: &mut CfRule) -> bool {
+    match rule {
+        CfRule::DataBar { min, max, color, gradient, show_value, extended } => {
+            let Some(db) = r.child("dataBar") else { return false };
+            let stops = cfvos(db);
+            if let [lo, hi] = stops.as_slice() {
+                *min = lo.clone();
+                *max = hi.clone();
+            }
+            *gradient = db.flag("gradient", true);
+            *show_value = db.flag("showValue", *show_value);
+            let paint = |name| db.child(name).map(|c| read_color(c, &cx.palette));
+            let length = |name| db.attr_u32(name).map(|n| n.min(100) as u8);
+            let opts = gridcraft_model::BarOptions {
+                min_length: length("minLength"),
+                max_length: length("maxLength"),
+                auto_min: db.kids("cfvo").next().is_some_and(|c| c.attr("type") == Some("autoMin")),
+                auto_max: db.kids("cfvo").nth(1).is_some_and(|c| c.attr("type") == Some("autoMax")),
+                border: db.flag("border", false),
+                direction: db.attr("direction").map(str::to_owned),
+                axis: db.attr("axisPosition").map(str::to_owned),
+                same_negative: db.flag("negativeBarColorSameAsPositive", false),
+                same_border: db.flag("negativeBarBorderColorSameAsPositive", true),
+                fill: paint("fillColor"),
+                outline: paint("borderColor"),
+                negative: paint("negativeFillColor"),
+                negative_outline: paint("negativeBorderColor"),
+                axis_color: paint("axisColor"),
+            };
+            if let Some(fill) = &opts.fill {
+                *color = fill.clone();
+            }
+            let native = gridcraft_model::BarOptions { axis: Some("none".into()), same_negative: true, same_border: true, ..Default::default() };
+            if opts != native {
+                *extended = Some(Box::new(opts));
+            }
+            true
+        }
+        CfRule::IconSet { set, thresholds, reverse, show_value, extended } => {
+            let Some(is) = r.child("iconSet") else { return false };
+            let icons: Vec<_> =
+                is.kids("cfIcon").map(|c| (c.attr("iconSet").unwrap_or("NoIcons").to_owned(), c.attr_u32("iconId").unwrap_or(0))).collect();
+            if let Some(name) = is.attr("iconSet") {
+                *set = name.to_owned();
+            }
+            let stops = cfvos(is);
+            if !stops.is_empty() {
+                *thresholds = stops;
+            }
+            *reverse = is.flag("reverse", *reverse);
+            *show_value = is.flag("showValue", *show_value);
+            let strict = is.kids("cfvo").map(|v| !v.flag("gte", true)).collect();
+            *extended = Some(Box::new(gridcraft_model::IconOptions { icons, strict, percent: is.attr_bool("percent") }));
+            true
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn read_x14_cf(cx: &mut Ctx<'_>, e: &El, sheet: &mut Sheet, kept_cells: &mut u64) {
     for cf in e.kids("conditionalFormatting") {
         let ranges = parse_sqref(cf.child("sqref").map(|s| s.text.as_str()));
@@ -166,29 +222,25 @@ pub(super) fn read_x14_cf(cx: &mut Ctx<'_>, e: &El, sheet: &mut Sheet, kept_cell
             let ty = r.attr("type").unwrap_or("");
             let linked = r.attr("id").and_then(|id| cx.cf_ext_ids.iter().find(|(i, _)| i == id.trim())).map(|(_, n)| *n);
             if let Some(n) = linked {
-                match (sheet.cond_formats.get_mut(n), r.child("dataBar")) {
-                    (Some(CondFormat { rule: CfRule::DataBar { gradient, .. }, .. }), Some(db)) => {
-                        *gradient = db.flag("gradient", true);
-                        // Only the fill style is modelled, with negatives in the bar's colour and no axis;
-                        // borders, lengths, other axis positions or negative colours are lost.
-                        let modelled = |k: &str, v: &str| {
-                            k == "gradient"
-                                || (k == "axisPosition" && v == "none")
-                                || (k == "negativeBarColorSameAsPositive" && matches!(v, "1" | "true"))
-                        };
-                        if db.attrs.iter().any(|(k, v)| !modelled(k, v)) || db.children.iter().any(|k| k.name != "cfvo") {
-                            cx.warn(format!("Excel 2010 conditional format extension \"{ty}\" was partly skipped (only its solid fill is kept)"));
-                        }
-                    }
-                    _ => cx.warn(format!("Excel 2010 conditional format extension \"{ty}\" was skipped")),
+                if !sheet.cond_formats.get_mut(n).is_some_and(|cf| extended_visual(cx, r, &mut cf.rule)) {
+                    cx.warn(format!("Excel 2010 conditional format extension \"{ty}\" was skipped"));
                 }
                 continue;
             }
             if ranges.is_empty() {
                 continue;
             }
-            // Only rule kinds whose formulas are kept and written back here; the others' x14
-            // forms add settings (bar fills and axes, custom icons) the model doesn't hold.
+            if matches!(ty, "dataBar" | "iconSet") {
+                if let Some(mut rule) = cf_rule(cx, r, ty, Vec::new(), Box::default()) {
+                    extended_visual(cx, r, &mut rule);
+                    if !push_cf(cx, sheet, &ranges, block_cells, r, rule, kept_cells) {
+                        break;
+                    }
+                } else {
+                    cx.warn(format!("Excel 2010 conditional format extension \"{ty}\" was skipped"));
+                }
+                continue;
+            }
             let supported = matches!(
                 ty,
                 "cellIs"

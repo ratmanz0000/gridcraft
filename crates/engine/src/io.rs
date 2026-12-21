@@ -144,13 +144,17 @@ fn decrypt_message(name: &str, e: gridcraft_xlsx::DecryptError) -> String {
 /// xlsx has no place for, out of their hidden names, and adopts the Python cells they hold (see
 /// [`adopt_python`]) within the limits of [`enforce_python_limits`].
 fn open_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook, Vec<String>)> {
-    let (mut wb, mut warnings) = read_plain(name, bytes, csv_as_text)?;
+    let (wb, warnings) = read_plain(name, bytes, csv_as_text)?;
+    Ok(prepare_import(wb, warnings))
+}
+
+fn prepare_import(mut wb: Workbook, mut warnings: Vec<String>) -> (Workbook, Vec<String>) {
     warnings.extend(crate::macros::load(&mut wb));
     crate::cmd::controls::load_action_names(&mut wb);
     warnings.extend(adopt_python(&mut wb));
     warnings.extend(enforce_python_limits(&mut wb));
     crate::cmd::data::migrate_loaded_autofilters(&mut wb);
-    Ok((wb, warnings))
+    (wb, warnings)
 }
 
 /// The most result cells [`adopt_python`] rebuilds from a file's cached spills, over all its
@@ -312,6 +316,43 @@ fn drop_damaged_values(wb: &mut Workbook) -> Vec<String> {
 }
 
 /// Parses bytes that aren't encrypted, as they are.
+fn read_xlsx(name: &str, bytes: &[u8], keep_arrays: bool) -> Result<(Workbook, gridcraft_xlsx::ReadReport)> {
+    let opts = (XLSX_FUNCTIONS, &gridcraft_calc::is_known_function as &dyn Fn(&str) -> bool);
+    let result = if keep_arrays { gridcraft_xlsx::read_xlsx_for_open(bytes, opts) } else { gridcraft_xlsx::read_xlsx_with(bytes, opts) };
+    result.map_err(|e| {
+        EngineError::Other(match (&e, gridcraft_xlsx::oversized_part(bytes)) {
+            (gridcraft_xlsx::IoError::TooLarge(_), Some((part, size))) => part_too_large_message(name, &part, size),
+            _ => format!("We can't open '{name}': {e}"),
+        })
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn staged_workbook(
+    name: &str,
+    bytes: &[u8],
+    format: gridcraft_xlsx::Format,
+    status: impl Fn(&'static str),
+) -> Result<(Workbook, Vec<String>, bool)> {
+    use gridcraft_xlsx::Format;
+    let (wb, report) = match format {
+        Format::Xlsx => read_xlsx(name, bytes, true)?,
+        Format::Xls => {
+            gridcraft_xlsx::read_xls_with(bytes, XLSX_FUNCTIONS).map_err(|e| EngineError::Other(format!("We can't open '{name}': {e}")))?
+        }
+        Format::Xlsb | Format::Ods => {
+            let read = if format == Format::Ods { gridcraft_xlsx::read_ods } else { gridcraft_xlsx::read_xlsb };
+            read(bytes).map_err(|e| EngineError::Other(format!("We can't import '{name}': {e}")))?
+        }
+        _ => return Err(EngineError::Other(format!("Unsupported workbook format for '{name}'."))),
+    };
+    status("Preparing worksheet data…");
+    let (mut wb, warnings) = prepare_import(wb, report.warnings);
+    status("Fitting row heights…");
+    fit_imported_rows(&mut wb);
+    Ok((wb, warnings, !report.needs_calculation))
+}
+
 fn read_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook, Vec<String>)> {
     let kind = FileKind::from_path(name);
     let sniffed = gridcraft_xlsx::sniff(bytes);
@@ -341,14 +382,7 @@ fn read_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook, 
     }
     // Text named `.xlsx` is read as text.
     if sniffed == gridcraft_xlsx::Format::Xlsx || (kind == Some(FileKind::Xlsx) && sniffed != gridcraft_xlsx::Format::Csv) {
-        // Google Sheets' export wrapper is read as the formula inside when GridCraft calculates it (#2871).
-        let (wb, report) = gridcraft_xlsx::read_xlsx_with(bytes, (XLSX_FUNCTIONS, &gridcraft_calc::is_known_function as &dyn Fn(&str) -> bool))
-            .map_err(|e| {
-                EngineError::Other(match (&e, gridcraft_xlsx::oversized_part(bytes)) {
-                    (gridcraft_xlsx::IoError::TooLarge(_), Some((part, size))) => part_too_large_message(name, &part, size),
-                    _ => format!("We can't open '{name}': {e}"),
-                })
-            })?;
+        let (wb, report) = read_xlsx(name, bytes, false)?;
         return Ok((wb, report.warnings));
     }
     if let Some(read) = read_html_table(name, kind, bytes, csv_as_text) {

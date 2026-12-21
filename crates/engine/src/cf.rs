@@ -17,6 +17,10 @@ pub struct CfLook {
     pub scale_fill: Option<[u8; 3]>,
     /// Data bar: fraction 0..=1 of the cell width, colour, gradient.
     pub bar: Option<(f32, [u8; 3], bool)>,
+    pub bar_start: f32,
+    pub bar_axis: Option<(f32, [u8; 3])>,
+    pub bar_outline: Option<[u8; 3]>,
+    pub bar_reversed: bool,
     /// Icon: set name and index (0 = lowest).
     pub icon: Option<(String, usize)>,
     pub hide_value: bool,
@@ -356,13 +360,63 @@ impl CfCache {
                     }
                     None
                 }
-                CfRule::DataBar { min, max, color, gradient, show_value } => {
+                CfRule::DataBar { min, max, color, gradient, show_value, extended } => {
                     if let Some(n) = v.as_f64() {
                         let lo = threshold(wb, sheet, c, st, min);
                         let hi = threshold(wb, sheet, c, st, max);
                         let lo = if lo > 0.0 { 0.0 } else { lo };
                         let frac = if hi > lo { ((n - lo) / (hi - lo)).clamp(0.0, 1.0) } else { 1.0 };
-                        if out.bar.is_none() {
+                        if out.bar.is_none()
+                            && let Some(opts) = extended
+                        {
+                            let hi = if opts.auto_max { hi.max(0.0) } else { hi };
+                            let negative = n < 0.0;
+                            let axis = match opts.axis.as_deref() {
+                                Some("middle") => 0.5,
+                                Some("none") => 0.0,
+                                _ if hi <= 0.0 => 1.0,
+                                _ if lo < 0.0 => -lo / (hi - lo),
+                                _ => 0.0,
+                            };
+                            let left = negative && axis > 0.0;
+                            let room = if left { axis } else { 1.0 - axis };
+                            let ratio = if opts.axis.as_deref() == Some("none") {
+                                frac
+                            } else if opts.axis.as_deref() == Some("middle") {
+                                n.abs() / lo.abs().max(hi.abs()).max(f64::MIN_POSITIVE)
+                            } else if left {
+                                n.abs() / lo.abs().max(f64::MIN_POSITIVE)
+                            } else {
+                                n / hi.max(f64::MIN_POSITIVE)
+                            };
+                            let low = f64::from(opts.min_length.unwrap_or(10)) / 100.0;
+                            let high = f64::from(opts.max_length.unwrap_or(90)) / 100.0;
+                            let width = if ratio > 0.0 { room * (low + (high - low) * ratio.min(1.0)) } else { 0.0 };
+                            let rtl = match opts.direction.as_deref() {
+                                Some("rightToLeft") => true,
+                                Some("leftToRight") => false,
+                                _ => sh.right_to_left,
+                            };
+                            let origin = if rtl { 1.0 - axis } else { axis };
+                            out.bar_reversed = left != rtl;
+                            out.bar_start = if out.bar_reversed { origin - width } else { origin } as f32;
+                            let resolve = |c: &Option<Color>| c.as_ref().and_then(|v| v.resolve(&wb.theme));
+                            let rgb = if negative && !opts.same_negative {
+                                resolve(&opts.negative).unwrap_or([255, 0, 0])
+                            } else {
+                                color.resolve(&wb.theme).unwrap_or([0x63, 0x8e, 0xc6])
+                            };
+                            if opts.border {
+                                let line = if negative && !opts.same_border { &opts.negative_outline } else { &opts.outline };
+                                out.bar_outline = Some(resolve(line).unwrap_or(rgb));
+                            }
+                            if axis > 0.0 && axis < 1.0 {
+                                out.bar_axis = Some((origin as f32, resolve(&opts.axis_color).unwrap_or([0; 3])));
+                            }
+                            out.bar = Some((width as f32, rgb, *gradient));
+                            out.hide_value |= !show_value;
+                            any = true;
+                        } else if out.bar.is_none() {
                             out.bar = Some((
                                 (frac as f32) * 0.9 + 0.1 * (frac > 0.0) as u8 as f32,
                                 color.resolve(&wb.theme).unwrap_or([0x63, 0x8E, 0xC6]),
@@ -374,7 +428,7 @@ impl CfCache {
                     }
                     None
                 }
-                CfRule::IconSet { set, thresholds, reverse, show_value } => {
+                CfRule::IconSet { set, thresholds, reverse, show_value, extended } => {
                     if let Some(n) = v.as_f64() {
                         let k = icon_count(set);
                         // One threshold per icon, the first being the lower bound (as in the file);
@@ -389,12 +443,23 @@ impl CfCache {
                             }
                         };
                         let cuts: Vec<f64> = lower.iter().map(|t| threshold(wb, sheet, c, st, t)).collect();
-                        let mut idx = cuts.iter().filter(|cut| n >= **cut).count();
+                        let mut idx = cuts
+                            .iter()
+                            .enumerate()
+                            .filter(
+                                |(i, cut)| {
+                                    if extended.as_ref().and_then(|o| o.strict.get(i + 1)) == Some(&true) { n > **cut } else { n >= **cut }
+                                },
+                            )
+                            .count();
                         if *reverse {
                             idx = k - 1 - idx.min(k - 1);
                         }
                         if out.icon.is_none() {
-                            out.icon = Some((set.clone(), idx.min(k - 1)));
+                            out.icon = Some(match extended.as_ref().and_then(|o| o.icons.get(idx)) {
+                                Some((name, id)) => (name.clone(), (*id as usize).min(icon_count(name) - 1)),
+                                None => (set.clone(), idx.min(k - 1)),
+                            });
                             out.hide_value |= !show_value;
                             any = true;
                         }
@@ -415,6 +480,9 @@ impl CfCache {
                     break;
                 }
             }
+        }
+        if out.icon.as_ref().is_some_and(|(s, _)| s.eq_ignore_ascii_case("NoIcons")) {
+            out.icon = None;
         }
         any.then_some(out)
     }

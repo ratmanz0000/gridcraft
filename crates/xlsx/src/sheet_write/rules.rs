@@ -149,15 +149,15 @@ pub(super) fn cf_rule_xml(cf: &CondFormat, priority: u32, out: &mut Out) -> Stri
             b.push_str("</colorScale>");
             format!("<cfRule type=\"colorScale\" priority=\"{priority}\"{stop}>{b}</cfRule>")
         }
-        CfRule::DataBar { min, max, color, show_value, gradient } => format!(
+        CfRule::DataBar { min, max, color, show_value, gradient, extended } => format!(
             "<cfRule type=\"dataBar\" priority=\"{priority}\"{stop}><dataBar{}>{}{}<color {}/></dataBar>{}</cfRule>",
             if *show_value { "" } else { " showValue=\"0\"" },
             cfvo_xml(min),
             cfvo_xml(max),
             if *color == Color::Auto { "rgb=\"FF638EC6\"".to_string() } else { color_attrs(color) },
-            if *gradient { String::new() } else { solid_bar_ext(priority) }
+            if *gradient && extended.is_none() { String::new() } else { solid_bar_ext(priority) }
         ),
-        CfRule::IconSet { set, thresholds, reverse, show_value } => {
+        CfRule::IconSet { set, thresholds, reverse, show_value, .. } => {
             let mut b = format!("<iconSet iconSet=\"{}\"", esc_attr(set));
             if *reverse {
                 b.push_str(" reverse=\"1\"");
@@ -187,6 +187,48 @@ pub(super) fn cf_rule_xml(cf: &CondFormat, priority: u32, out: &mut Out) -> Stri
 /// GridCraft draws negative values in the bar's colour from the low end, with no axis; the x14
 /// defaults are an automatic axis and a separate negative colour, so both are written out.
 pub(super) fn solid_bar_x14(cf: &CondFormat, priority: u32) -> Option<String> {
+    if let CfRule::DataBar { min, max, gradient, show_value, extended: Some(opts), .. } = &cf.rule {
+        let id = solid_bar_id(priority);
+        let mut xml = format!(
+            "<x14:cfRule type=\"dataBar\" id=\"{id}\"><x14:dataBar gradient=\"{}\" showValue=\"{}\" border=\"{}\" negativeBarColorSameAsPositive=\"{}\" negativeBarBorderColorSameAsPositive=\"{}\"",
+            u8::from(*gradient),
+            u8::from(*show_value),
+            u8::from(opts.border),
+            u8::from(opts.same_negative),
+            u8::from(opts.same_border)
+        );
+        for (key, value) in [("axisPosition", &opts.axis), ("direction", &opts.direction)] {
+            if let Some(v) = value {
+                let _ = write!(xml, " {key}=\"{}\"", esc_attr(v));
+            }
+        }
+        for (key, value) in [("minLength", opts.min_length), ("maxLength", opts.max_length)] {
+            if let Some(v) = value {
+                let _ = write!(xml, " {key}=\"{v}\"");
+            }
+        }
+        xml.push('>');
+        for (threshold, auto, tag) in [(min, opts.auto_min, "autoMin"), (max, opts.auto_max, "autoMax")] {
+            if auto && matches!(threshold, CfValueKind::Min | CfValueKind::Max) {
+                let _ = write!(xml, "<x14:cfvo type=\"{tag}\"/>");
+            } else {
+                xml.push_str(&x14_cfvo(threshold));
+            }
+        }
+        for (tag, color) in [
+            ("fillColor", &opts.fill),
+            ("borderColor", &opts.outline),
+            ("negativeFillColor", &opts.negative),
+            ("negativeBorderColor", &opts.negative_outline),
+            ("axisColor", &opts.axis_color),
+        ] {
+            if let Some(c) = color {
+                let _ = write!(xml, "<x14:{tag} {}/>", color_attrs(c));
+            }
+        }
+        xml.push_str("</x14:dataBar></x14:cfRule>");
+        return Some(xml);
+    }
     let CfRule::DataBar { min, max, gradient: false, .. } = &cf.rule else { return None };
     let (id, lo, hi) = (solid_bar_id(priority), x14_cfvo(min), x14_cfvo(max));
     Some(format!(
@@ -212,6 +254,36 @@ fn sheet_refs(f: &str, own: &str) -> (bool, bool) {
 /// MS-XLSX 2.6.27 (CT_CfRule) forbids 3-D spans (`sheet-range-reference`) in `xm:f`, so a rule
 /// with one stays in the main section.
 pub(super) fn x14_cf_rule_xml(cf: &CondFormat, own: &str, priority: u32, out: &mut Out) -> Option<String> {
+    if let CfRule::IconSet { set, thresholds, reverse, show_value, extended: Some(opts) } = &cf.rule {
+        out.x14_cf_rules += 1;
+        let mut xml = format!(
+            "<x14:cfRule type=\"iconSet\" priority=\"{priority}\" id=\"{}\"{}><x14:iconSet iconSet=\"{}\" showValue=\"{}\" reverse=\"{}\"",
+            x14_cf_rule_guid(out.x14_cf_rules),
+            if cf.stop_if_true { " stopIfTrue=\"1\"" } else { "" },
+            esc_attr(set),
+            u8::from(*show_value),
+            u8::from(*reverse)
+        );
+        if !opts.icons.is_empty() {
+            xml.push_str(" custom=\"1\"");
+        }
+        if let Some(percent) = opts.percent {
+            let _ = write!(xml, " percent=\"{}\"", u8::from(percent));
+        }
+        xml.push('>');
+        for (i, value) in thresholds.iter().enumerate() {
+            let mut element = x14_cfvo(value);
+            if opts.strict.get(i) == Some(&true) {
+                element.insert_str("<x14:cfvo".len(), " gte=\"0\"");
+            }
+            xml.push_str(&element);
+        }
+        for (name, index) in &opts.icons {
+            let _ = write!(xml, "<x14:cfIcon iconSet=\"{}\" iconId=\"{index}\"/>", esc_attr(name));
+        }
+        xml.push_str("</x14:iconSet></x14:cfRule>");
+        return Some(xml);
+    }
     let (ty, extra, formulas, style): (&str, String, Vec<&str>, &Style) = match &cf.rule {
         CfRule::CellIs { op, a, b, style } => {
             ("cellIs", format!(" operator=\"{}\"", cf_op_name(*op)), std::iter::once(a.as_str()).chain(b.as_deref()).collect(), style)

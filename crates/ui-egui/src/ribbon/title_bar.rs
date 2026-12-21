@@ -1,5 +1,5 @@
 use super::controls::{act, control_keytip};
-use super::{Color32, Icon, Sense, SheetApp, Stroke, StrokeKind, Tokens, Ui, icon_button, json, pos2, small_button, theme, theme_choices, vec2};
+use super::{Color32, Icon, Sense, SheetApp, Stroke, StrokeKind, Tokens, Ui, icon_button, json, pos2, theme, theme_choices, vec2};
 
 /// macOS draws the window into the title bar (`with_fullsize_content_view`) and AppKit paints the
 /// traffic lights itself, centred in its standard 28 pt title-bar band. Moving them would take
@@ -46,103 +46,54 @@ pub fn title_bar(app: &mut SheetApp, ui: &mut Ui) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
         }
         ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 1.;
             ui.add_space(TITLE_LEFT_PAD);
+            let lang = app.ui.language;
             // AutoSave toggle (saves after each change when the workbook has a file).
-            ui.label(egui::RichText::new(app.ui.language.tr("AutoSave")).font(theme::ui_font(12.5)).color(t.text_dim));
+            if rect.width() >= 1320. {
+                ui.label(egui::RichText::new(lang.tr("AutoSave")).font(theme::ui_font(12.5)).color(t.text_dim));
+            }
             let on = app.ui.autosave;
-            let (r, resp) = ui.allocate_exact_size(vec2(30.0, 16.0), Sense::click());
+            let (r, resp) = ui.allocate_exact_size(vec2(30.0, ch), Sense::click());
+            let r = egui::Rect::from_center_size(r.center(), vec2(30., 16.));
             ui.painter().rect_filled(r, 8.0, if on { t.accent } else { Color32::TRANSPARENT });
             ui.painter().rect_stroke(r, 8.0, Stroke::new(1.0, if on { t.accent } else { t.text_dim }), StrokeKind::Inside);
             let knob = if on { pos2(r.right() - 8.0, r.center().y) } else { pos2(r.left() + 8.0, r.center().y) };
             ui.painter().circle_filled(knob, 5.0, if on { t.on_accent } else { t.text_dim });
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, lang.tr("AutoSave")));
             if resp.on_hover_text(app.ui.language.tr("AutoSave: save after every change (workbooks saved to a file)")).clicked() {
                 app.toggle_autosave();
             }
             ui.add_space(6.0);
-            let __k = icon_button(ui, Icon::Home, t.text_dim, "Home", vec2(26.0, ch));
-            control_keytip(app, ui, &__k, "start");
-            if __k.clicked() {
-                app.open_dialog("start", json!({}));
+            if app.ui.ribbon_tab != "Home" || app.ui.ribbon_collapsed || app.backstage.is_some() {
+                file_actions(app, ui, ch);
+                history_actions(app, ui, ch);
             }
-            if icon_button(ui, Icon::Save, t.text_dim, "Save", vec2(26.0, ch)).clicked()
-                // File operations must include the cell the user is still editing (as the File > Save menu item already does).
-                && app.commit_edit(0, 0, false, false)
-            {
-                app.run_or_alert("file.save", json!({}));
-            }
-            // The commands' own availability: there must be a step, and no undo group may be open on
-            // the document (an action that spans several calls is still running).
-            let can_undo = gridcraft_engine::cmd::can_undo(&app.session).is_ok();
-            let can_redo = gridcraft_engine::cmd::can_redo(&app.session).is_ok();
-            // Named and marked enabled or not for assistive technology (and the UI tests).
-            let undo = icon_button(ui, Icon::Undo, if can_undo { t.text_dim } else { t.text_disabled }, "Undo", vec2(26.0, ch));
-            undo.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_undo, "Undo"));
-            if undo.clicked() && can_undo {
-                app.run_or_alert("edit.undo", json!({}));
-            }
-            let undo_list = icon_button(ui, Icon::Chevron, t.text_dim, "Undo list", vec2(14.0, ch));
-            egui::Popup::menu(&undo_list).show(|ui| {
-                let labels: Vec<String> = if can_undo {
-                    app.session.active().map(|d| d.undo.iter().rev().take(20).map(|e| e.label.clone()).collect()).unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                if labels.is_empty() {
-                    ui.label("Can't Undo");
-                }
-                for (i, l) in labels.iter().enumerate() {
-                    if ui.button(format!("Undo {l}")).clicked() {
-                        app.run_or_alert("edit.undo", json!({"steps": i + 1}));
-                    }
-                }
-            });
-            let redo = icon_button(ui, Icon::Redo, if can_redo { t.text_dim } else { t.text_disabled }, "Redo", vec2(26.0, ch));
-            redo.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_redo, "Redo"));
-            if redo.clicked() && can_redo {
-                app.run_or_alert("edit.redo", json!({}));
-            }
-            let more = icon_button(ui, Icon::More, t.text_dim, "More commands", vec2(26.0, ch));
-            egui::Popup::menu(&more).show(|ui| {
-                for (label, id) in [
-                    ("New Workbook", "file.new"),
-                    ("Open…", "file.open"),
-                    ("Save As…", "file.saveAs"),
-                    ("Sort A to Z", "data.sortAscending"),
-                    ("Calculate Now", "formulas.calculateNow"),
-                ] {
-                    if ui.button(label).clicked() {
-                        app.run_or_alert(id, json!({}));
-                    }
-                }
-                if ui.button("Print…").clicked() {
-                    app.print_now(json!({}));
-                }
-            });
-            let left_end = ui.min_rect().right();
+            let mut left_end = ui.min_rect().right();
             let right = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if app.window_controls {
                     ui.add_space(3.0 * CONTROL_W);
                 }
                 ui.add_space(8.0);
-                let __k = icon_button(ui, Icon::Search, t.text_dim, "Search commands", vec2(28.0, ch));
+                let __k = icon_button(ui, Icon::Search, t.text_dim, "Search commands", vec2(28.0, ch)).accessible_name(lang.tr("Search commands"));
                 control_keytip(app, ui, &__k, "commandSearch");
                 if __k.clicked() {
                     app.open_dialog("commandSearch", json!({}));
                 }
-                let share = small_button(ui, Icon::Share, "Share", "Share: export or save a copy", true);
+                let share = icon_button(ui, Icon::Share, t.text_dim, "Share", vec2(26., ch)).accessible_name(lang.tr("Share"));
                 egui::Popup::menu(&share).show(|ui| {
-                    if ui.button("Export as PDF…").clicked() {
+                    if ui.button(lang.tr("Export as PDF…")).clicked() {
                         app.run_or_alert("file.exportPdf", json!({}));
                     }
                     for (label, fmt) in
                         [("Save a Copy as Excel Workbook (.xlsx)…", "xlsx"), ("Export as CSV…", "csv"), ("Export as Web Page (.html)…", "html")]
                     {
-                        if ui.button(label).clicked() {
+                        if ui.button(lang.tr(label)).clicked() {
                             app.open_dialog("saveCopy", json!({"format": fmt}));
                         }
                     }
                 });
-                let __k = icon_button(ui, Icon::Comment, t.text_dim, "Comments", vec2(28.0, ch));
+                let __k = icon_button(ui, Icon::Comment, t.text_dim, "Comments", vec2(28.0, ch)).accessible_name(lang.tr("Comments"));
                 control_keytip(app, ui, &__k, "comments");
                 if __k.clicked() {
                     app.open_dialog("comments", json!({}));
@@ -159,13 +110,94 @@ pub fn title_bar(app: &mut SheetApp, ui: &mut Ui) {
                 theme.context_menu(|ui| theme_choices(app, ui));
                 ui.min_rect().left()
             });
-            // Centred title, cut with "…" so it never runs under the controls on either side.
+            // Reserve draggable title space before deciding how many tabs fit.
+            let free = right.inner - left_end;
+            if app.backstage.is_none() {
+                let reserve = (free * 0.18).clamp(72., 170.);
+                let strip =
+                    egui::Rect::from_min_max(pos2(left_end + 4., rect.top()), pos2((right.inner - reserve).max(left_end + 4.), rect.bottom()));
+                let mut tabs = ui.new_child(
+                    egui::UiBuilder::new().id_salt("inline_tabs").max_rect(strip).layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                super::tab_strip(app, &mut tabs, TITLE_BAR_H);
+                left_end = tabs.min_rect().right();
+            }
+            let center = pos2((left_end + right.inner) / 2., rect.center().y);
             let title = app.session.active().map(|d| d.display_title()).unwrap_or_default();
             let dirty = app.session.active().is_some_and(|d| d.is_dirty());
-            let max_w = title_max_width(rect.center().x, left_end, right.inner);
-            paint_title(ui, rect.center(), &title, dirty, max_w, t.text);
+            let max_w = title_max_width(center.x, left_end, right.inner);
+            paint_title(ui, center, &title, dirty, max_w, t.text);
         });
     });
+}
+
+pub(super) fn file_actions(app: &mut SheetApp, ui: &mut Ui, ch: f32) {
+    let t = Tokens::get(ui.ctx());
+    let lang = app.ui.language;
+    let __k = icon_button(ui, Icon::Home, t.text, "Home", vec2(26.0, ch)).accessible_name(lang.tr("Home"));
+    control_keytip(app, ui, &__k, "start");
+    if __k.clicked() {
+        app.open_dialog("start", json!({}));
+    }
+    if icon_button(ui, Icon::Save, t.text, "Save", vec2(26.0, ch)).accessible_name(lang.tr("Save")).clicked()
+                // File operations must include the cell the user is still editing (as the File > Save menu item already does).
+                && app.commit_edit(0, 0, false, false)
+    {
+        app.run_or_alert("file.save", json!({}));
+    }
+    let more = icon_button(ui, Icon::More, t.text, "More commands", vec2(26.0, ch)).accessible_name(lang.tr("More commands"));
+    egui::Popup::menu(&more).show(|ui| {
+        for (label, id) in [
+            ("New Workbook", "file.new"),
+            ("Open…", "file.open"),
+            ("Save As…", "file.saveAs"),
+            ("Sort A to Z", "data.sortAscending"),
+            ("Calculate Now", "formulas.calculateNow"),
+        ] {
+            if ui.button(lang.tr(label)).clicked() {
+                app.run_or_alert(id, json!({}));
+            }
+        }
+        if ui.button(lang.tr("Print…")).clicked() {
+            app.print_now(json!({}));
+        }
+    });
+}
+
+pub(super) fn history_actions(app: &mut SheetApp, ui: &mut Ui, ch: f32) {
+    let t = Tokens::get(ui.ctx());
+    let lang = app.ui.language;
+    // The commands' own availability: there must be a step, and no undo group may be open on
+    // the document (an action that spans several calls is still running).
+    let can_undo = gridcraft_engine::cmd::can_undo(&app.session).is_ok();
+    let can_redo = gridcraft_engine::cmd::can_redo(&app.session).is_ok();
+    // Named and marked enabled or not for assistive technology (and the UI tests).
+    let undo = icon_button(ui, Icon::Undo, if can_undo { t.text } else { t.text_disabled }, "Undo", vec2(26.0, ch));
+    undo.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_undo, lang.tr("Undo")));
+    if undo.clicked() && can_undo {
+        app.run_or_alert("edit.undo", json!({}));
+    }
+    let undo_list = icon_button(ui, Icon::Chevron, t.text, "Undo list", vec2(26.0, ch)).accessible_name(lang.tr("Undo list"));
+    egui::Popup::menu(&undo_list).show(|ui| {
+        let labels: Vec<String> = if can_undo {
+            app.session.active().map(|d| d.undo.iter().rev().take(20).map(|e| e.label.clone()).collect()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if labels.is_empty() {
+            ui.label(lang.tr("Can't Undo"));
+        }
+        for (i, l) in labels.iter().enumerate() {
+            if ui.button(format!("{} {l}", lang.tr("Undo"))).clicked() {
+                app.run_or_alert("edit.undo", json!({"steps": i + 1}));
+            }
+        }
+    });
+    let redo = icon_button(ui, Icon::Redo, if can_redo { t.text } else { t.text_disabled }, "Redo", vec2(26.0, ch));
+    redo.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_redo, lang.tr("Redo")));
+    if redo.clicked() && can_redo {
+        app.run_or_alert("edit.redo", json!({}));
+    }
 }
 
 /// Lay out the title truncated to fit `max_w` together with the unsaved marker (when `dirty`).

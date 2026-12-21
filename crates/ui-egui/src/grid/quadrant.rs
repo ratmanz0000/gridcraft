@@ -321,7 +321,7 @@ fn paint_cell_decorations(q: &QuadrantPaint<'_>, c: CellRef, rect: Rect, lk: &Lo
     if let Some(l) = cfl
         && let Some((frac, rgb, gradient)) = l.bar
     {
-        paint_data_bar(p, rect, frac, rgb, gradient);
+        paint_data_bar(p, rect, frac, rgb, gradient, l);
     }
     if let Some(l) = cfl
         && let Some((set, idx)) = &l.icon
@@ -339,23 +339,40 @@ fn paint_cell_decorations(q: &QuadrantPaint<'_>, c: CellRef, rect: Rect, lk: &Lo
 /// Most repeats of a fill character laid out in one cell.
 const MAX_FILL_REPEATS: usize = 8192;
 
-fn paint_data_bar(p: &egui::Painter, rect: Rect, frac: f32, rgb: [u8; 3], gradient: bool) {
-    let bar = Rect::from_min_size(pos2(rect.left() + 2.0, rect.top() + 2.0), vec2((rect.width() - 4.0) * frac, rect.height() - 4.0));
-    let col = theme::color32(rgb);
-    if gradient {
-        let mut mesh = egui::Mesh::default();
-        let light =
-            Color32::from_rgb(((rgb[0] as u16 + 255 * 3) / 4) as u8, ((rgb[1] as u16 + 255 * 3) / 4) as u8, ((rgb[2] as u16 + 255 * 3) / 4) as u8);
-        let i = mesh.vertices.len() as u32;
-        for (pt, cc) in [(bar.left_top(), col), (bar.right_top(), light), (bar.right_bottom(), light), (bar.left_bottom(), col)] {
-            mesh.colored_vertex(pt, cc);
+fn paint_data_bar(p: &egui::Painter, rect: Rect, frac: f32, rgb: [u8; 3], gradient: bool, l: &gridcraft_engine::cf::CfLook) {
+    let area = rect.shrink(2.);
+    if !area.is_positive() {
+        return;
+    }
+    let bar = Rect::from_min_size(area.min + vec2(area.width() * l.bar_start, 0.), vec2(area.width() * frac, area.height()));
+    if bar.is_positive() {
+        let col = theme::color32(rgb);
+        if gradient {
+            let mut mesh = egui::Mesh::default();
+            let light = Color32::from_rgb(
+                ((rgb[0] as u16 + 255 * 3) / 4) as u8,
+                ((rgb[1] as u16 + 255 * 3) / 4) as u8,
+                ((rgb[2] as u16 + 255 * 3) / 4) as u8,
+            );
+            let i = mesh.vertices.len() as u32;
+            let (col, light) = if l.bar_reversed { (light, col) } else { (col, light) };
+            for (pt, cc) in [(bar.left_top(), col), (bar.right_top(), light), (bar.right_bottom(), light), (bar.left_bottom(), col)] {
+                mesh.colored_vertex(pt, cc);
+            }
+            mesh.add_triangle(i, i + 1, i + 2);
+            mesh.add_triangle(i, i + 2, i + 3);
+            p.add(mesh);
+            p.rect_stroke(bar, 0.0, Stroke::new(1.0, col), StrokeKind::Inside);
+        } else {
+            p.rect_filled(bar, 0.0, col);
         }
-        mesh.add_triangle(i, i + 1, i + 2);
-        mesh.add_triangle(i, i + 2, i + 3);
-        p.add(mesh);
-        p.rect_stroke(bar, 0.0, Stroke::new(1.0, col), StrokeKind::Inside);
-    } else {
-        p.rect_filled(bar, 0.0, col);
+        if let Some(color) = l.bar_outline {
+            p.rect_stroke(bar, 0., Stroke::new(1., theme::color32(color)), StrokeKind::Inside);
+        }
+    }
+    if let Some((axis, color)) = l.bar_axis {
+        let x = area.left() + axis * area.width();
+        p.line_segment([pos2(x, area.top()), pos2(x, area.bottom())], Stroke::new(1., theme::color32(color)));
     }
 }
 

@@ -25,12 +25,25 @@ pub(super) struct SavedFormula {
 
 impl SavedFormula {
     pub(super) fn capture(wb: &Workbook, sheet: usize, at: CellRef, cell: &Cell) -> Option<Self> {
+        Self::capture_inner(wb, sheet, at, cell, None)
+    }
+
+    // The graph builder has already checked the workbook ordinal and parsed
+    // this cell or matched it against a parsed copy template.
+    pub(super) fn capture_external(wb: &Workbook, sheet: usize, at: CellRef, cell: &Cell, unparsed: bool) -> Option<Self> {
+        Self::capture_inner(wb, sheet, at, cell, Some(unparsed))
+    }
+
+    fn capture_inner(wb: &Workbook, sheet: usize, at: CellRef, cell: &Cell, external_parse_failed: Option<bool>) -> Option<Self> {
         let formula = cell.formula.as_ref()?;
         if formula.array.is_some()
             || wb.sheet(sheet)?.spill_ranges.contains_key(&at)
             || !matches!(cell.value, Value::Number(_) | Value::Text(_) | Value::Bool(_) | Value::Error(_))
         {
             return None;
+        }
+        if let Some(unparsed_external) = external_parse_failed {
+            return Some(Self { formula: Arc::clone(formula), value: cell.value.clone(), unparsed_external });
         }
         let external = workbook_reference_ordinals(&formula.text).any(|(_, ordinal)| ordinal > 0);
         let has_candidate = formula.with_expr(|e| external || contains_unknown_call(wb, sheet, e));

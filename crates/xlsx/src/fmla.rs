@@ -163,10 +163,42 @@ fn strip_param_prefix(n: String) -> String {
 
 /// Formula text read from a file → model text (strips prefixes when it parses).
 pub fn from_file(text: &str) -> String {
+    from_file_checked(text, None).0
+}
+
+/// Only skip implicit intersection when every operand is already scalar.
+/// Inspect the import tree before discarding it, avoiding a second parse.
+pub(crate) fn from_file_checked(text: &str, check: Option<crate::FunctionInfo>) -> (String, bool) {
     let body = text.strip_prefix('=').unwrap_or(text);
     match gridcraft_formula::parse(body) {
-        Ok(e) => gridcraft_formula::print(&strip_param_prefixes(e)),
-        Err(_) => body.to_string(),
+        Ok(e) => {
+            let scalar = check.is_some_and(|functions| simple_scalar(&e, functions, 24));
+            let canonical = if scalar { e } else { strip_param_prefixes(e) };
+            (gridcraft_formula::print(&canonical), scalar)
+        }
+        Err(_) => (body.to_string(), false),
+    }
+}
+
+// A direct table reference is consumed whole by a lookup. All other arguments
+// must be scalar. Leave names, spills and deep expressions to the legacy pass.
+fn simple_scalar(e: &Expr, functions: crate::FunctionInfo, depth: u8) -> bool {
+    use gridcraft_formula::{BinOp, SheetSel, UnOp};
+    let Some(next) = depth.checked_sub(1) else { return false };
+    let scalar = |arg: &Expr| simple_scalar(arg, functions, next);
+    match e {
+        Expr::Ref(r) => r.range().is_single() && !matches!(r.sheet, SheetSel::Span(..)),
+        Expr::Number(_) | Expr::Bool(_) | Expr::Text(_) => true,
+        Expr::Paren(x) | Expr::Unary(UnOp::Neg | UnOp::Plus | UnOp::Percent, x) => scalar(x),
+        Expr::Binary(op, a, b) => !matches!(op, BinOp::Range | BinOp::Union | BinOp::Intersect) && scalar(a) && scalar(b),
+        Expr::Call(name, args) if (functions.is_builtin)(name) => match name.as_str() {
+            "IF" | "IFERROR" | "IFNA" => (2..=3).contains(&args.len()) && args.iter().all(scalar),
+            "VLOOKUP" | "HLOOKUP" if (3..=4).contains(&args.len()) => {
+                matches!(&args[1], Expr::Ref(r) if !matches!(r.sheet, SheetSel::Span(..))) && scalar(&args[0]) && args[2..].iter().all(scalar)
+            }
+            _ => false,
+        },
+        _ => false,
     }
 }
 

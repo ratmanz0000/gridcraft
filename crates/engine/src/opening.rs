@@ -4,8 +4,36 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{Builder, JoinHandle};
 
+struct Progress {
+    start: std::time::Instant,
+    phase: std::sync::Mutex<&'static str>,
+    log: Option<std::fs::File>,
+}
+
+impl Progress {
+    fn new() -> Self {
+        let log = std::env::var_os("GRIDCRAFT_OPEN_TIMINGS").filter(|v| v == "1").and_then(|_| {
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+            let path = std::env::temp_dir().join(format!("gridcraft-open-{}-{stamp}.log", std::process::id()));
+            std::fs::File::create_new(path).ok()
+        });
+        Self { start: std::time::Instant::now(), phase: std::sync::Mutex::new("Reading worksheets…"), log }
+    }
+
+    fn set(&self, phase: &'static str) {
+        if let Ok(mut label) = self.phase.lock() {
+            *label = phase;
+        }
+        if let Some(mut log) = self.log.as_ref() {
+            use std::io::Write;
+            let _ = writeln!(log, "{} ms  {phase}", self.start.elapsed().as_millis());
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Queue {
+    progress: Option<Arc<Progress>>,
     loading: Option<(String, JoinHandle<Result<Prepared>>)>,
     pub(super) ready: Option<(String, Prepared)>,
     pub(super) interactive: bool,
@@ -15,43 +43,68 @@ pub(super) struct Queue {
 }
 
 pub(super) struct Prepared {
+    pub format: gridcraft_xlsx::Format,
+    pub cached: bool,
+    pub repair: Vec<gridcraft_calc::Key>,
     pub wb: Workbook,
     pub warnings: Vec<String>,
     pub calc: Calc,
 }
 
 impl Session {
+    pub fn import_status(&self) -> Option<(&'static str, u64)> {
+        let progress = self.opening.progress.as_ref()?;
+        Some((*progress.phase.try_lock().ok()?, progress.start.elapsed().as_secs()))
+    }
+
     pub fn importing_workbook(&self) -> bool {
         self.opening.loading.is_some()
     }
 
     /// File access has already passed the caller's path and size checks. Only
     /// owned bytes cross the thread boundary, never a session or file handle.
-    pub(super) fn start_import(&mut self, path: String, bytes: Vec<u8>) -> Result<()> {
+    pub(super) fn start_import(&mut self, path: String, bytes: Vec<u8>, format: gridcraft_xlsx::Format) -> Result<()> {
         let name = path.clone();
         let region = self.region();
         let directory = crate::io::source_dir(&path);
         let source = crate::io::source_path(&path);
+        let progress = Arc::new(Progress::new());
+        let status = progress.clone();
         let _ = gridcraft_model::PIVOT_INDEXER.set(crate::pivot::index_cells);
         let handle = Builder::new()
-            .name("xlsx-import".into())
+            .name("workbook-import".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                let (mut wb, warnings) = crate::io::open_bytes(&name, &bytes)?;
+                status.set("Reading worksheets…");
+                let (mut wb, warnings, reusable) = crate::io::staged_workbook(&name, &bytes, format, |phase| status.set(phase))?;
+                status.set("Checking saved results…");
+                if let Some(mut log) = status.log.as_ref() {
+                    use std::io::Write;
+                    let mut formulas = 0u64;
+                    let mut missing = 0u64;
+                    let mut arrays = 0u64;
+                    for sheet in &wb.sheets {
+                        for (_, cell) in sheet.cells.iter() {
+                            if let Some(f) = &cell.formula {
+                                formulas += 1;
+                                missing += u64::from(cell.value.is_empty());
+                                arrays += u64::from(f.dynamic || f.array.is_some());
+                            }
+                        }
+                    }
+                    let _ = writeln!(log, "format={format:?} sheets={} formulas={formulas} missing={missing} arrays={arrays} vba={} macros={} refresh={} iterative={} mode={:?}",
+                        wb.sheets.len(), wb.vba_project.is_some(), wb.macros.len(), !reusable, wb.calc.iterative, wb.calc.mode);
+                }
                 drop(bytes);
                 wb.region = region;
                 wb.source_dir = directory;
                 wb.source_path = source;
-                let mut calc = Calc::new();
-                wb.opening_recalc = large_formula_book(&wb);
-                if wb.opening_recalc {
-                    calc.rebuild(&wb);
-                } else if wb.write_reservation.is_none() {
-                    calc.recalc_all(&mut wb);
-                }
-                Ok(Prepared { wb, warnings, calc })
+                let (calc,cached,repair)=prepare_open_calc(&mut wb,format,reusable,|phase|status.set(phase));
+                status.set(if cached { "Opening with saved results…" } else if wb.opening_recalc { "Background recalculation required…" } else { "Preparing workbook view…" });
+                Ok(Prepared { wb, warnings, calc, cached, repair, format })
             })
             .map_err(|e| EngineError::Other(e.to_string()))?;
+        self.opening.progress = Some(progress);
         self.opening.loading = Some((path, handle));
         Ok(())
     }
@@ -63,6 +116,7 @@ impl Session {
             return Ok(None);
         }
         let Some((path, handle)) = self.opening.loading.take() else { return Ok(None) };
+        self.opening.progress = None;
         let prepared = handle.join().map_err(|_| EngineError::Other("Workbook import failed.".into()))??;
         self.opening.ready = Some((path.clone(), prepared));
         Ok(Some(path))
@@ -89,35 +143,105 @@ impl Job {
     fn start(d: &DocState) -> Result<Self> {
         let source = d.wb.clone();
         let input = source.clone();
+        // A changed snapshot must never inherit the original file's cache claim.
+        let cached = d.open_cache.upgrade().is_some_and(|original| Arc::ptr_eq(&source, &original));
+        let edits = d.open_edits.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         let handle = Builder::new()
             .name("workbook-recalc".into())
             .stack_size(8 * 1024 * 1024)
-            .spawn(move || Calc::recalc_snapshot((*input).clone(), flag))
+            .spawn(move || {
+                // Sample once on this worker. The platform reports the process's
+                // current resident set PLUS available physical RAM, not free RAM.
+                let compact = craft_platform::usage::sample().is_some_and(|m| m.available.saturating_sub(m.used) < 1024 * 1024 * 1024);
+                Calc::open_snapshot_with_changes((*input).clone(), flag, cached, compact, &edits)
+            })
             .map_err(|e| EngineError::Other(e.to_string()))?;
         Ok(Self { uid: d.uid, revision: d.revision, source, cancel, handle })
     }
 }
 
 pub(super) fn large_formula_book(wb: &Workbook) -> bool {
+    cached_formulas(wb, 10_000, false).is_ok()
+}
+
+fn cached_formulas(wb: &Workbook, minimum: usize, allow_repair: bool) -> std::result::Result<(usize, Vec<gridcraft_calc::Key>), &'static str> {
     if wb.calc.mode == gridcraft_model::CalcMode::Manual {
-        return false;
+        return Err("Preparing manual calculation…");
     }
     let mut count = 0;
-    for sheet in &wb.sheets {
-        for (_, cell) in sheet.cells.iter() {
-            if let Some(formula) = &cell.formula {
-                count += 1;
-                // Spill followers are reconstructed during calculation. A partial
-                // cache would show blanks as if they were actual results.
-                if cell.value.is_empty() || formula.dynamic || formula.array.is_some() {
-                    return false;
+    let mut array_count = 0;
+    let mut repair = Vec::new();
+    let mut budget = 16_000_000u64;
+    for (si, sheet) in wb.sheets.iter().enumerate() {
+        for (at, cell) in sheet.cells.iter() {
+            let Some(f) = &cell.formula else { continue };
+            count += 1;
+            if !f.dynamic && f.array.is_none() {
+                if cell.value.is_empty() {
+                    if !allow_repair {
+                        return Err("Calculating missing results…");
+                    }
+                    repair.push((si, at));
                 }
+                continue;
+            }
+            if !allow_repair || f.expr.is_none() || cell.value == gridcraft_core::Value::Error(gridcraft_core::CellError::Spill) {
+                return Err("Calculating array formulas…");
+            }
+            array_count += 1;
+            let range = f.array.or_else(|| sheet.spill_ranges.get(&at).copied()).ok_or("Calculating array formulas…")?;
+            if range.start != at || (!range.is_single() && sheet.spill_ranges.get(&at) != Some(&range)) {
+                return Err("Calculating array formulas…");
+            }
+            budget =
+                budget.checked_sub(range.count() + sheet.merges.len() as u64 + sheet.tables.len() as u64).ok_or("Calculating array formulas…")?;
+            if sheet.merges.iter().any(|m| m.intersects(&range)) || (!range.is_single() && sheet.tables.iter().any(|t| t.range.intersects(&range))) {
+                return Err("Calculating array formulas…");
+            }
+            let mut missing = cell.value.is_empty();
+            for c in range.iter().skip(1) {
+                if sheet.cells.has(c) {
+                    return Err("Calculating array formulas…");
+                }
+                missing |= sheet.spill.get(&c).is_none_or(|v| v.is_empty());
+            }
+            if missing {
+                repair.push((si, at));
             }
         }
     }
-    count >= 10_000
+    if count >= minimum || array_count >= 100 { Ok((count, repair)) } else { Err("Calculating workbook…") }
+}
+
+/// Carry incomplete cached formulas alongside edits so the worker repairs
+/// their dependent closure after building the graph, even after a restart.
+pub(super) fn prepare_open_calc(wb: &mut Workbook, format: gridcraft_xlsx::Format, reusable: bool, status: impl Fn(&'static str)) -> (Calc, bool, Vec<gridcraft_calc::Key>) {
+    let mut calc = Calc::new();
+    let xlsx = format == gridcraft_xlsx::Format::Xlsx;
+    let allow_arrays = xlsx && reusable && !wb.calc.iterative && wb.write_reservation.is_none();
+    let eligibility = cached_formulas(wb, if xlsx { 10_000 } else { 1 }, allow_arrays);
+    wb.opening_recalc = false;
+    if format == gridcraft_xlsx::Format::Ods || wb.write_reservation.is_some() {
+        return (calc, false, Vec::new());
+    }
+    match eligibility {
+        Ok((count, missing)) if count < 10_000 && !missing.is_empty() => {
+            status("Calculating missing results…");
+            calc.rebuild(wb);
+            calc.cells_changed(wb, &missing);
+        }
+        Ok((_, missing)) => {
+            wb.opening_recalc = true;
+            return (calc, reusable && !wb.calc.iterative, missing);
+        }
+        Err(reason) => {
+            status(reason);
+            calc.recalc_all(wb);
+        }
+    }
+    (calc, false, Vec::new())
 }
 
 impl Session {
@@ -161,6 +285,8 @@ impl Session {
             d.saved = d.wb.clone();
         }
         d.calc = calc;
+        d.open_cache = std::sync::Weak::new();
+        d.open_edits = Vec::new();
         d.revision = d.revision.saturating_add(1);
         Ok(())
     }

@@ -469,6 +469,23 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
     if let Some(t0) = t0 {
         eprintln!("commit: edit {:?}, {} changed", since(t0), changed.len());
     }
+    // Preserve the cache only across ordinary edits with a complete list of
+    // changed cells. A structural edit or a different snapshot invalidates it.
+    #[cfg(not(target_arch = "wasm32"))]
+    let track = wb.opening_recalc
+        && !structural
+        && !recalc_all
+        && !filter_changed
+        && !rebuild_deps
+        && !changed.is_empty()
+        && d.open_edits.len().saturating_add(changed.len()) <= 100_000
+        && wb.names == d.wb.names
+        && wb.calc == d.wb.calc
+        && d.open_cache.upgrade().is_some_and(|source| std::sync::Arc::ptr_eq(&source, &d.wb));
+    #[cfg(not(target_arch = "wasm32"))]
+    if track {
+        d.open_edits.extend_from_slice(&changed);
+    }
     if structural || recalc_all || (filter_changed && (!changed.is_empty() || rebuild_deps)) {
         d.calc.recalc_all(&mut wb);
     } else if filter_changed {
@@ -509,6 +526,10 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
         eprintln!("commit: + rows {:?}", since(t0));
     }
     d.wb = std::sync::Arc::new(wb);
+    #[cfg(not(target_arch = "wasm32"))]
+    if track {
+        d.open_cache = std::sync::Arc::downgrade(&d.wb);
+    }
     d.selection = sel;
     Ok(r)
 }

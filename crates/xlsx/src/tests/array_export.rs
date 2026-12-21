@@ -162,6 +162,24 @@ fn scalar_formulas_constants_and_legacy_cse_do_not_require_dynamic_metadata() {
 }
 
 #[test]
+fn legacy_lookup_only_consumes_the_table_as_a_range() {
+    let source = super::minimal(
+        r#"<sheetData><row r="2"><c r="F2"><f>IF(A2=0,0,VLOOKUP(A2,$A$1:$B$3,2,0))</f><v>7</v></c>
+        <c r="G2"><f>IF(A2=0,0,VLOOKUP(A1:A3,$A$1:$B$3,2,0))</f><v>7</v></c></row></sheetData>"#,
+        &[],
+        "",
+        "",
+    );
+    let (opened, _) = read_xlsx(&source).unwrap();
+    let sheet = &opened.sheets[0];
+    let single = sheet.cell(at("F2")).unwrap();
+    assert_eq!(single.value, Value::Number(7.0));
+    assert!(!single.formula.as_ref().unwrap().text.contains('@'));
+    let ranged = sheet.cell(at("G2")).unwrap();
+    assert!(ranged.formula.as_ref().unwrap().text.contains("@A1:A3"));
+}
+
+#[test]
 fn legacy_index_match_formulas_remain_scalar_after_xlsx_roundtrip() {
     let source = super::minimal(
         r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c><c r="B1"><v>0.1</v></c><c r="D1" t="inlineStr"><is><t>c</t></is></c><c r="E1" t="inlineStr"><is><t>x</t></is></c><c r="F1"><f>INDEX($B$1:$B$3,MATCH(D1,$A$1:$A$3,0))</f><v>0.7</v></c><c r="F3" t="str"><f>IF(E1=&quot;&quot;,&quot;&quot;,INDEX($B$1:$B$3,MATCH(D1,$A$1:$A$3,0)))</f><v>0.7</v></c><c r="F5"><f>VLOOKUP(D1,$A$1:$B$3,2,FALSE)</f><v>0.7</v></c><c r="F6"><f>SUM($B$1:$B$3)</f><v>1.2</v></c><c r="F7"><f>MATCH(D1,$A$1:$A$3,0)</f><v>3</v></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>b</t></is></c><c r="B2"><v>0.4</v></c><c r="F2"><f>IFERROR(INDEX($B$1:$B$3,MATCH(D1,$A$1:$A$3,0)),0)</f><v>0.7</v></c></row><row r="3"><c r="A3" t="inlineStr"><is><t>c</t></is></c><c r="B3"><v>0.7</v></c></row></sheetData>"#,

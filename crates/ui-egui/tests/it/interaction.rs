@@ -1661,6 +1661,7 @@ fn circle_invalid_data_warns_when_its_scan_was_cut_short() {
     assert!(n.text.contains("100,000 cell visits"), "{}", n.text);
     // An open-time warning keeps its action when the scan note joins it.
     h.state_mut().notice = Some(gridcraft_ui_egui::Notice {
+        details: Default::default(),
         text: "Macros.".into(),
         kind: gridcraft_ui_egui::NoticeKind::Info,
         action: Some(("More".into(), "macros".into())),
@@ -1731,7 +1732,8 @@ fn a_short_notice_takes_much_less_height_than_a_long_wrapped_one() {
     let mut h = crate::common::harness_with(crate::common::builder().with_size(size), crate::common::app(blank()), 4);
     let grid_top = |h: &crate::common::Harness| h.state().grid.rect.expect("grid drawn").top();
     let none = grid_top(&h);
-    let notice = |text: String| gridcraft_ui_egui::Notice { text, kind: gridcraft_ui_egui::NoticeKind::Info, action: None };
+    let notice =
+        |text: String| gridcraft_ui_egui::Notice { details: Default::default(), text, kind: gridcraft_ui_egui::NoticeKind::Info, action: None };
 
     h.state_mut().notice = Some(notice("The workbook has macros.".into()));
     h.run_steps(3);

@@ -9,6 +9,23 @@ fn rt(src: &str) -> String {
 }
 
 #[test]
+fn numeric_external_prefix_matches_quoted_sheet() -> Result<(), ParseError> {
+    for raw in ["[1]Rates!A1", "IF(D2>[1]Rates!$B$2,C2*[1]Rates!$A$2,0)", "SUM([12]Лист!A1:A3)"] {
+        let quoted = raw.replace("[1]Rates!", "'[1]Rates'!").replace("[12]Лист!", "'[12]Лист'!");
+        let expr = parse(raw)?;
+        assert_eq!(expr, parse(&quoted)?);
+        assert_eq!(parse(&print(&expr))?, expr);
+    }
+    assert_eq!(print(&parse("[1]Data!$A$1")?), "[1]Data!$A$1");
+    assert_eq!(print(&parse("'[1]Data sheet'!A1")?), "'[1]Data sheet'!A1");
+    assert!(matches!(parse("Table[1]")?, Expr::Struct(_)));
+    assert!(matches!(parse("[1]")?, Expr::Struct(_)));
+    assert!(matches!(parse("[1] Rates!A1")?, Expr::Binary(..)));
+    assert!(parse("[abc]Rates!A1").is_err());
+    Ok(())
+}
+
+#[test]
 fn range_end_repeating_sheet_name_round_trips() {
     assert_eq!(rt("'a'!A1:'a'!B2"), "a!A1:a!B2");
     assert_eq!(rt("Sheet1!A1:Sheet1!B2"), "Sheet1!A1:Sheet1!B2");

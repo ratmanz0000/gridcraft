@@ -45,6 +45,8 @@ impl SheetApp {
             self.notice = None;
             return;
         }
+        let lang = self.ui.language;
+        let details = msgs.iter().map(|m| lang.tr(m).to_owned()).collect::<std::sync::Arc<[String]>>();
         let sheets = msgs.iter().copied().find(|m| m.starts_with(SHEETS_ADVISORY_PREFIX));
         let vba: Vec<&str> = msgs
             .iter()
@@ -62,23 +64,21 @@ impl SheetApp {
             } else {
                 "This workbook contains VBA macros. GridCraft keeps them when you save as .xlsm, but does not run them."
             };
-            let mut text = text.to_owned();
+            let mut text = lang.tr(text).to_owned();
             if let Some(sheets) = sheets {
                 text.push('\n');
                 text.push_str(sheets);
             }
-            self.notice = Some(Notice { text, kind: NoticeKind::Warning, action: Some(("What this means".into(), "macros".into())) });
+            self.notice =
+                Some(Notice { details, text, kind: NoticeKind::Warning, action: Some((lang.tr("What this means").into(), "macros".into())) });
         } else {
-            let mut text = if msgs.len() == 1 {
-                msgs[0].to_string()
-            } else {
-                format!("{} items in this file were handled differently. First: {}", msgs.len(), msgs[0])
-            };
+            let mut text =
+                if msgs.len() == 1 { details[0].clone() } else { format!("{} ({}) — {}", lang.tr("Import details"), msgs.len(), details[0]) };
             if let Some(sheets) = sheets.filter(|warning| *warning != msgs[0]) {
                 text.push('\n');
                 text.push_str(sheets);
             }
-            self.notice = Some(Notice { text, kind: NoticeKind::Info, action: None });
+            self.notice = Some(Notice { details, text, kind: NoticeKind::Info, action: None });
         }
     }
 
@@ -152,7 +152,12 @@ impl SheetApp {
                 let uid = self.session.active().map(|d| d.uid).unwrap_or_default();
                 if self.held_losses.get(&uid) != Some(&losses) {
                     let text = format!("AutoSave is on hold for this workbook. {}", losses.messages().join(" "));
-                    self.notice = Some(Notice { text, kind: NoticeKind::Warning, action: Some(("Save…".into(), "saveLoss".into())) });
+                    self.notice = Some(Notice {
+                        details: Default::default(),
+                        text,
+                        kind: NoticeKind::Warning,
+                        action: Some(("Save…".into(), "saveLoss".into())),
+                    });
                     self.held_losses.insert(uid, losses);
                 }
                 return;

@@ -29,6 +29,7 @@ mod passthrough;
 mod pivot;
 mod pivot_model;
 mod python_part;
+mod open_profile;
 mod read;
 mod richdata;
 mod sheet_read;
@@ -91,6 +92,8 @@ pub enum IoError {
 /// What a lenient read skipped or repaired.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReadReport {
+    /// The producer explicitly invalidated saved formula results.
+    pub needs_calculation: bool,
     pub warnings: Vec<String>,
     /// A CSV read: how many records the text has and the most fields one of them has, blank ones
     /// included, which a paste covers. The sheet's used range holds only the non-empty cells.
@@ -165,7 +168,7 @@ impl Default for FunctionInfo {
 /// package relationships, so every main-part content type is accepted), with the default
 /// [`FunctionInfo`].
 pub fn read_xlsx(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
-    read::read_xlsx(bytes, ReadOptions::default())
+    read::read_xlsx(bytes, ReadOptions::default(), false)
 }
 
 /// Caller-supplied function facts for [`read_xlsx_with`]: both legacy-formula [`FunctionInfo`]
@@ -196,7 +199,13 @@ impl<'a, F: Fn(&str) -> bool> From<&'a F> for ReadOptions<'a> {
 
 /// [`read_xlsx`] with caller-supplied function facts and/or Google Sheets export unwrap predicate (#2871).
 pub fn read_xlsx_with<'a>(bytes: &[u8], opts: impl Into<ReadOptions<'a>>) -> Result<(Workbook, ReadReport), IoError> {
-    read::read_xlsx(bytes, opts.into())
+    read::read_xlsx(bytes, opts.into(), false)
+}
+
+/// Interactive import only. The caller must validate the spill cache and
+/// repair missing results before exposing the workbook to the user.
+pub fn read_xlsx_for_open<'a>(bytes: &'a [u8], opts: impl Into<ReadOptions<'a>>) -> Result<(Workbook, ReadReport), IoError> {
+    read::read_xlsx(bytes, opts.into(), true)
 }
 
 /// The part of a zip package that declares more than [`MAX_PART`] unpacked bytes, with that size:

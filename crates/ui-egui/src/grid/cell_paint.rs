@@ -329,7 +329,41 @@ pub(super) fn paint_cf_icon(p: &Painter, r: Rect, set: &str, idx: usize) {
         )
     };
     let lower = set.to_ascii_lowercase();
-    if lower.contains("arrow") {
+    let c = r.center();
+    let s = r.width().min(r.height()) * 0.46;
+    if lower == "3stars" {
+        let gold = palette3[1];
+        let points: Vec<_> = (0..10)
+            .map(|i| {
+                let a = std::f32::consts::PI * i as f32 / 5.;
+                c + egui::vec2(a.sin(), -a.cos()) * s * if i % 2 == 0 { 1. } else { 0.46 }
+            })
+            .collect();
+        let fill = p.with_clip_rect(Rect::from_min_max(r.min, pos2(r.left() + r.width() * idx.min(2) as f32 / 2., r.bottom())));
+        for i in 0..10 {
+            fill.add(egui::Shape::convex_polygon(vec![c, points[i], points[(i + 1) % 10]], gold, egui::Stroke::NONE));
+        }
+        p.add(egui::Shape::closed_line(points, egui::Stroke::new(1., Color32::from_rgb(163, 112, 15))));
+    } else if lower == "3triangles" {
+        if idx == 1 {
+            p.line_segment([pos2(c.x - s, c.y), pos2(c.x + s, c.y)], egui::Stroke::new(2., col));
+        } else {
+            let dy = if idx == 0 { s } else { -s };
+            p.add(egui::Shape::convex_polygon(
+                vec![pos2(c.x, c.y + dy), pos2(c.x + s, c.y - dy * 0.6), pos2(c.x - s, c.y - dy * 0.6)],
+                col,
+                egui::Stroke::NONE,
+            ));
+        }
+    } else if lower == "5boxes" {
+        for (i, (dx, dy)) in [(-1., -1.), (0., -1.), (0., 0.), (-1., 0.)].into_iter().enumerate() {
+            let cell = Rect::from_min_size(c + egui::vec2(dx, dy) * s, egui::vec2(s, s));
+            if i < idx {
+                p.rect_filled(cell, 0., Color32::DARK_GRAY);
+            }
+            p.rect_stroke(cell, 0., egui::Stroke::new(1., Color32::GRAY), egui::StrokeKind::Inside);
+        }
+    } else if lower.contains("arrow") {
         let c = r.center();
         let s = r.width() / 2.0;
         let pts = if idx + 1 == n {

@@ -395,207 +395,180 @@ pub fn color_palette_fixed(ui: &mut Ui, theme_colors: &[u32; 12], none_label: &s
     palette(ui, theme_colors, none_label, false)
 }
 
-/// Shared body of [`color_palette`] and [`color_palette_fixed`]: a 7×10 palette (six tinted theme rows
-/// above ten standard colours), then Recent Colors; the separator and More Colors… button appear only
-/// when `more_colors` is true; an existing picker state renders while open. Arrow keys move a highlight
-/// through all 70 swatches (rows clamp, columns
-/// wrap), Enter picks it, and those key events are stripped so the grid behind does not react; while More
-/// Colors… is open its HSVA/hex widgets take the keys instead. The None label returns `Some("none")`;
-/// otherwise the result is the picked hex or `None`. Highlight, picker state and recent colours live in
-/// egui temp storage, and More Colors… OK falls back to the picker colour for an invalid typed hex and
-/// records the result as the newest recent colour (capped at `RECENT_COLORS`).
+/// The palette has a fixed ten-column pitch. Its width is independent of the
+/// surrounding menu, form and default Grid column width.
 fn palette(ui: &mut Ui, theme_colors: &[u32; 12], none_label: &str, more_colors: bool) -> Option<String> {
-    let t = Tokens::get(ui.ctx());
-    let mut picked = None;
-    const ROWS: usize = 7; // 6 tint rows + 1 standard row
     const COLS: usize = 10;
+    const GRID: f32 = 238.;
+    const GAP: f32 = 12.;
+    const PICKER: f32 = GRID;
+    let t = Tokens::get(ui.ctx());
+    let lang = i18n::current(ui.ctx());
     let pal_id = ui.scope_id().with("__color_palette");
-    let mut cur: Option<(usize, usize)> = ui.data_mut(|d| d.get_temp(pal_id)).unwrap_or(None);
     let more_id = pal_id.with("more");
     let mut more: Option<MoreColors> = ui.data_mut(|d| d.get_temp(more_id)).unwrap_or(None);
-    let (mut dl, mut dr, mut du, mut dd, mut ent) = (false, false, false, false, false);
-    if more.is_none() {
-        ui.input(|i| {
-            dl = i.key_pressed(egui::Key::ArrowLeft);
-            dr = i.key_pressed(egui::Key::ArrowRight);
-            du = i.key_pressed(egui::Key::ArrowUp);
-            dd = i.key_pressed(egui::Key::ArrowDown);
-            ent = i.key_pressed(egui::Key::Enter);
-        });
-    }
-    if dl || dr || du || dd {
-        cur = match cur {
-            None => Some((
-                0,
-                if dr {
-                    1
-                } else if dl {
-                    COLS - 1
-                } else {
-                    0
-                },
-            )),
-            Some((r, c)) => {
-                let r2 = if du {
-                    r.saturating_sub(1)
-                } else if dd {
-                    (r + 1).min(ROWS - 1)
-                } else {
-                    r
-                };
-                let c2 = if dl {
-                    (c + COLS - 1) % COLS
-                } else if dr {
-                    (c + 1) % COLS
-                } else {
-                    c
-                };
-                Some((r2, c2))
-            }
-        };
-    }
-    if dl || dr || du || dd || ent {
-        ui.ctx().input_mut(|i| {
-            i.events.retain(|e| {
-                !matches!(
-                    e,
-                    egui::Event::Key {
-                        key: egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::Enter,
-                        pressed: true,
-                        ..
-                    }
-                )
-            });
-        });
-    }
-    let theme_hex = |base: u32, tint: f64| -> String {
-        let rgb = [(base >> 16) as u8, (base >> 8) as u8, base as u8];
-        let c = gridcraft_engine::model::style::apply_tint(rgb, tint);
-        let (r0, r1, r2) = (c[0], c[1], c[2]);
-        format!("#{r0:02X}{r1:02X}{r2:02X}")
-    };
-    let std_hex = ["#C00000", "#FF0000", "#FFC000", "#FFFF00", "#92D050", "#00B050", "#00B0F0", "#0070C0", "#002060", "#7030A0"];
-    if ent && let Some((r, c)) = cur {
-        picked = Some(if r < ROWS - 1 {
-            let base = theme_colors.get(c).copied().unwrap_or(0);
-            theme_hex(base, [0.0f64, 0.8, 0.6, 0.4, -0.25, -0.5][r])
-        } else {
-            std_hex[c].to_string()
-        });
-        ui.data_mut(|d| d.remove_temp::<Option<(usize, usize)>>(pal_id));
-    }
-    if ui.button(none_label).clicked() {
-        picked = Some("none".to_string());
-    }
-    ui.label(egui::RichText::new("Theme Colors").small());
-    let order = [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9];
-    let tints = [0.0f64, 0.8, 0.6, 0.4, -0.25, -0.5];
-    egui::Grid::new(ui.scope_id().with("theme_grid")).spacing(vec2(2.0, 2.0)).show(ui, |ui| {
-        for (row, tint) in tints.iter().enumerate() {
-            for (col, &i) in order.iter().enumerate() {
-                let base = theme_colors.get(i).copied().unwrap_or(0);
-                let rgb = [(base >> 16) as u8, (base >> 8) as u8, base as u8];
-                let c = gridcraft_engine::model::style::apply_tint(rgb, *tint);
-                let col32 = Color32::from_rgb(c[0], c[1], c[2]);
-                let (r, resp) = ui.allocate_exact_size(vec2(16.0, 14.0), Sense::click());
-                ui.painter().rect_filled(r, 1.0, col32);
-                ui.painter().rect_stroke(r, 1.0, Stroke::new(1.0, t.separator), StrokeKind::Inside);
-                if resp.hovered() || cur == Some((row, col)) {
-                    ui.painter().rect_stroke(r.expand(1.0), 1.0, Stroke::new(1.5, t.cat(Cat::Orange)), StrokeKind::Outside);
-                }
-                if resp.clicked() {
-                    picked = Some(theme_hex(base, *tint));
-                }
-            }
-            ui.end_row();
-        }
-    });
-    ui.label(egui::RichText::new("Standard Colors").small());
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        for (col, hex) in std_hex.iter().enumerate() {
-            let c = gridcraft_engine::model::Color::from_hex(hex)
-                .and_then(|c| c.resolve(&Default::default()))
-                .map(theme::color32)
-                .unwrap_or(Color32::BLACK);
-            let (r, resp) = ui.allocate_exact_size(vec2(16.0, 14.0), Sense::click());
-            ui.painter().rect_filled(r, 1.0, c);
-            if resp.hovered() || cur == Some((ROWS - 1, col)) {
-                ui.painter().rect_stroke(r.expand(1.0), 1.0, Stroke::new(1.5, t.cat(Cat::Orange)), StrokeKind::Outside);
-            }
-            if resp.clicked() {
-                picked = Some(hex.to_string());
-            }
-        }
-    });
-    // Recent Colors: the custom colours picked below, newest first.
     let mut recent: Vec<String> = ui.ctx().data(|d| d.get_temp(recent_colors_id())).unwrap_or_default();
-    if !recent.is_empty() {
-        ui.label(egui::RichText::new("Recent Colors").small());
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for hex in &recent {
-                let c = parse_hex(hex).map_or(Color32::BLACK, |c| Color32::from_rgb(c[0], c[1], c[2]));
-                let (r, resp) = ui.allocate_exact_size(vec2(16.0, 14.0), Sense::click());
-                ui.painter().rect_filled(r, 1.0, c);
-                ui.painter().rect_stroke(r, 1.0, Stroke::new(1.0, Color32::from_gray(200)), StrokeKind::Inside);
-                if resp.hovered() {
-                    ui.painter().rect_stroke(r.expand(1.0), 1.0, Stroke::new(1.5, Color32::from_rgb(0xE8, 0x7D, 0x2B)), StrokeKind::Outside);
-                }
-                if resp.on_hover_text(hex).clicked() {
-                    picked = Some(hex.clone());
-                }
-            }
+    let mut picked = None;
+    let popup = ui.stack().contained_in(egui::UiKind::Menu) || ui.stack().contained_in(egui::UiKind::Popup);
+    // A popup can resize to the viewport, while an inline editor must stay
+    // inside its column. In a narrow layout the picker replaces the swatches.
+    let viewport = (ui.ctx().content_rect().width() - 40.).max(180.);
+    let room = if popup { viewport } else { ui.available_width().min(viewport) };
+    // Keep the swatches anchored when the editor opens, including near the
+    // right edge of the window. Reserve space for the popup frame.
+    let right_room = ui.ctx().content_rect().right() - ui.max_rect().left() - 16.;
+    let wide = room.min(right_room) >= GRID + GAP + PICKER;
+    let width = GRID.min(room.max(180.));
+    let editing = more.is_some();
+    if popup {
+        ui.set_width(if wide && editing { GRID + GAP + PICKER } else { width });
+    }
+    let std_hex = ["#C00000", "#FF0000", "#FFC000", "#FFFF00", "#92D050", "#00B050", "#00B0F0", "#0070C0", "#002060", "#7030A0"];
+    let tints = [0.0f64, 0.8, 0.6, 0.4, -0.25, -0.5];
+    let row_count = 7 + usize::from(!recent.is_empty());
+    let recent_count = recent.len();
+    let row_len = |r: usize| if r == 7 { recent_count } else { COLS };
+    let focus = ui.memory(|m| m.focused());
+    let active = (0..row_count).find_map(|r| (0..row_len(r)).find(|&c| Some(pal_id.with((r, c))) == focus).map(|c| (r, c)));
+    let mut target = None;
+    if active.is_some() || (popup && !editing) {
+        use egui::Key;
+        let arrow = ui.input_mut(|i| {
+            [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown].into_iter().find(|&k| i.consume_key(egui::Modifiers::NONE, k))
         });
-    }
-    if more_colors {
-        ui.separator();
-    }
-    if more_colors && ui.button("More Colors…").clicked() {
-        let start = recent.first().and_then(|h| parse_hex(h)).unwrap_or([0x44, 0x72, 0xC4]);
-        more = Some(MoreColors::new(start));
-    }
-    if let Some(m) = more.as_mut() {
-        let mut done = false;
-        // The saturation / value area with its hue bar and egui's red-green-blue boxes, then the hex
-        // box with the new colour beside it.
-        if egui::color_picker::color_picker_hsva_2d(ui, &mut m.hsva, egui::color_picker::Alpha::Opaque) {
-            m.hex = hex_of(m.hsva.to_srgb());
+        if let Some(key) = arrow {
+            let (mut r, mut c) = active.unwrap_or_default();
+            match key {
+                Key::ArrowLeft => c = (c + row_len(r) - 1) % row_len(r),
+                Key::ArrowRight => c = (c + 1) % row_len(r),
+                Key::ArrowUp => r = r.saturating_sub(1),
+                Key::ArrowDown if active.is_some() => r = (r + 1).min(row_count - 1),
+                _ => {}
+            }
+            target = Some((r, c.min(row_len(r) - 1)));
         }
-        ui.horizontal(|ui| {
-            let label = ui.label("Hex");
-            let r = ui.add(egui::TextEdit::singleline(&mut m.hex).desired_width(72.0).char_limit(7)).labelled_by(label.id);
-            if r.changed()
-                && let Some(c) = parse_hex(&m.hex)
-            {
-                m.hsva = egui::ecolor::Hsva::from_srgb(c);
+    }
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = GAP;
+        ui.horizontal_top(|ui| {
+            if !editing || wide {
+                ui.vertical(|ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing = vec2(2., 2.);
+                    let step = ((width + 2.) / COLS as f32).floor();
+                    let side = step - 2.;
+                    if ui.button(lang.tr(none_label)).clicked() {
+                        picked = Some("none".into());
+                    }
+                    for r in 0..row_count {
+                        if let Some(key) = match r {
+                            0 => Some("Theme Colors"),
+                            6 => Some("Standard Colors"),
+                            7 => Some("Recent Colors"),
+                            _ => None,
+                        } {
+                            ui.add_space(3.);
+                            ui.label(egui::RichText::new(lang.tr(key)).small());
+                        }
+                        // Allocate a single strip. Every row has identical coordinates and hit areas.
+                        let (_, strip) = ui.allocate_space(vec2(width, side));
+                        for c in 0..row_len(r) {
+                            let rgb = if let Some(tint) = tints.get(r) {
+                                let base = theme_colors[c];
+                                gridcraft_engine::model::style::apply_tint([(base >> 16) as u8, (base >> 8) as u8, base as u8], *tint)
+                            } else {
+                                parse_hex(if r == 6 { std_hex[c] } else { &recent[c] }).unwrap_or_default()
+                            };
+                            let hex = hex_of(rgb);
+                            let rect = Rect::from_min_size(strip.min + vec2(c as f32 * step, 0.), vec2(side, side));
+                            let resp = ui.interact(rect, pal_id.with((r, c)), Sense::click());
+                            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &hex));
+                            let filter = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
+                            if target == Some((r, c)) {
+                                ui.memory_mut(|m| m.request_focus_with_filter(resp.id, filter));
+                                resp.scroll_to_me(None);
+                            } else if resp.has_focus() {
+                                ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, filter));
+                            }
+                            ui.painter().rect_filled(rect, 2., Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+                            ui.painter().rect_stroke(rect, 2., Stroke::new(1., t.separator), StrokeKind::Inside);
+                            if resp.hovered() || resp.has_focus() {
+                                ui.painter().rect_stroke(rect, 2., Stroke::new(1.5, t.cat(Cat::Orange)), StrokeKind::Outside);
+                            }
+                            if resp.on_hover_text(&hex).clicked() {
+                                picked = Some(hex);
+                                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                            }
+                        }
+                    }
+                    if more_colors {
+                        ui.add_space(4.);
+                        if ui.selectable_label(editing, lang.tr("More Colors…")).clicked() {
+                            let start = recent.first().and_then(|h| parse_hex(h)).unwrap_or([0x44, 0x72, 0xC4]);
+                            more = (!editing).then(|| MoreColors::new(start));
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                });
             }
-            let c = m.hsva.to_srgb();
-            let (sw, _) = ui.allocate_exact_size(vec2(36.0, 18.0), Sense::hover());
-            ui.painter().rect_filled(sw, 1.0, Color32::from_rgb(c[0], c[1], c[2]));
-            ui.painter().rect_stroke(sw, 1.0, Stroke::new(1.0, Color32::from_gray(160)), StrokeKind::Inside);
-            ui.label(egui::RichText::new("New").small());
+            if editing && let Some(m) = more.as_mut() {
+                let done = ui
+                    .vertical(|ui| {
+                        let pane = if wide { PICKER } else { width };
+                        ui.set_width(pane);
+                        ui.spacing_mut().item_spacing = vec2(4., 4.);
+                        ui.spacing_mut().slider_width = pane;
+                        let mut done = false;
+                        // The saturation / value area with its hue bar and egui's red-green-blue boxes, then the hex
+                        // box with the new colour beside it.
+                        if egui::color_picker::color_picker_hsva_2d(ui, &mut m.hsva, egui::color_picker::Alpha::Opaque) {
+                            m.hex = hex_of(m.hsva.to_srgb());
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            let label = ui.label(lang.tr("Hex"));
+                            let r = ui.add(egui::TextEdit::singleline(&mut m.hex).desired_width(65.0).char_limit(7)).labelled_by(label.id);
+                            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                            }
+                            if r.changed()
+                                && let Some(c) = parse_hex(&m.hex)
+                            {
+                                m.hsva = egui::ecolor::Hsva::from_srgb(c);
+                            }
+                            let c = m.hsva.to_srgb();
+                            let (sw, _) = ui.allocate_exact_size(vec2(24.0, 18.0), Sense::hover());
+                            ui.painter().rect_filled(sw, 1.0, Color32::from_rgb(c[0], c[1], c[2]));
+                            ui.painter().rect_stroke(sw, 1.0, Stroke::new(1.0, Color32::from_gray(160)), StrokeKind::Inside);
+                            ui.label(egui::RichText::new(lang.tr("Color|New")).small());
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.button(format!("  {}  ", lang.tr("OK"))).clicked() {
+                                // A hex still being typed that is not a colour falls back to the picker's.
+                                let c = parse_hex(&m.hex).unwrap_or_else(|| m.hsva.to_srgb());
+                                let hex = hex_of(c);
+                                remember_color(&mut recent, &hex);
+                                picked = Some(hex);
+                                done = true;
+                            }
+                            if ui.button(lang.tr("Cancel")).clicked() {
+                                done = true;
+                            }
+                        });
+
+                        done
+                    })
+                    .inner;
+                if done {
+                    more = None;
+                }
+            }
         });
-        ui.horizontal(|ui| {
-            if ui.button("  OK  ").clicked() {
-                // A hex still being typed that is not a colour falls back to the picker's.
-                let c = parse_hex(&m.hex).unwrap_or_else(|| m.hsva.to_srgb());
-                let hex = hex_of(c);
-                remember_color(&mut recent, &hex);
-                picked = Some(hex);
-                done = true;
-            }
-            if ui.button("Cancel").clicked() {
-                done = true;
-            }
-        });
-        if done {
-            more = None;
-        }
+    });
+    if picked.is_some() {
+        more = None;
     }
     ui.ctx().data_mut(|d| d.insert_temp(recent_colors_id(), recent));
     ui.data_mut(|d| d.insert_temp(more_id, more));
-    ui.data_mut(|d| d.insert_temp(pal_id, cur));
     picked
 }
 
@@ -713,11 +686,20 @@ pub fn notice_bar(app: &mut SheetApp, ui: &mut Ui) {
                 ui.vertical(|ui| {
                     egui::ScrollArea::vertical().max_height(max_text_height).min_scrolled_height(max_text_height).show(ui, |ui| {
                         ui.label(egui::RichText::new(&notice.text).font(theme::ui_font(12.5)).color(t.text));
+                        if notice.details.len() > 1 || notice.details.first().is_some_and(|m| m != &notice.text) {
+                            egui::CollapsingHeader::new(format!("{} ({})", app.ui.language.tr("Import details"), notice.details.len()))
+                                .id_salt(("import", app.session.active_window()))
+                                .show(ui, |ui| {
+                                    for message in notice.details.iter() {
+                                        ui.label(message.as_str());
+                                    }
+                                });
+                        }
                     });
                 });
             },
             |ui| {
-                if icon_button(ui, Icon::Close, t.text_dim, "Dismiss", vec2(20.0, 20.0)).clicked() {
+                if icon_button(ui, Icon::Close, t.text_dim, app.ui.language.tr("Dismiss"), vec2(20.0, 20.0)).clicked() {
                     dismiss = true;
                 }
                 if let Some((label, dialog)) = &notice.action

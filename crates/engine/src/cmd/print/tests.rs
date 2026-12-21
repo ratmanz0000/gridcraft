@@ -783,6 +783,59 @@ fn two_by_two_pages() -> Session {
     s
 }
 
+#[test]
+fn page_range_preserves_original_order_and_footer_numbers() {
+    let mut s = two_by_two_pages();
+    let p = json!({"pageRange":"4, 2-3, 3-4"});
+    let preview = s.execute("file.printPreview", p.clone()).unwrap();
+    assert_eq!(preview["totalPages"], 4);
+    assert_eq!(preview["pages"], 3);
+    let numbers: Vec<_> = preview["pageList"].as_array().unwrap().iter().map(|page| page["page"].clone()).collect();
+    assert_eq!(numbers, json!([2, 3, 4]).as_array().unwrap().clone());
+    for cmd in ["file.print", "file.exportPdf"] {
+        let result = s.execute(cmd, p.clone()).unwrap();
+        assert_eq!(result["pages"], preview["pages"]);
+        let pdf = crate::io::base64_decode(result["base64"].as_str().unwrap()).unwrap();
+        assert!(!contains(&pdf, "(Page 1 of 4) Tj"));
+        for number in 2..=4 {
+            assert!(contains(&pdf, &format!("(Page {number} of 4) Tj")));
+        }
+    }
+    let all = s.execute("file.printPreview", json!({"pageRange":"  "})).unwrap();
+    assert_eq!(all["pages"], 4);
+}
+
+#[test]
+fn page_ranges_accept_typographic_dashes_and_report_missing_pages() {
+    let mut s = two_by_two_pages();
+    for range in ["1-2", "1–2", "1 — 2", "1−2", "1‑2", "1‐2", "1‒2", "1―2", "1﹣2", "1－2"] {
+        let preview = s.execute("file.printPreview", json!({"pageRange":range})).unwrap();
+        assert_eq!(preview["pages"], 2);
+    }
+    let mixed = json!({"pageRange":" 3—4; 1, 3–4 ; 4 "});
+    let preview = s.execute("file.printPreview", mixed.clone()).unwrap();
+    let numbers: Vec<_> = preview["pageList"].as_array().unwrap().iter().map(|p| p["page"].as_u64().unwrap()).collect();
+    assert_eq!(numbers, [1, 3, 4]);
+    for cmd in ["file.print", "file.exportPdf"] {
+        assert_eq!(s.execute(cmd, mixed.clone()).unwrap()["pages"], 3);
+    }
+    let error = s.execute("file.printPreview", json!({"pageRange":"1-5"})).unwrap_err();
+    assert!(error.to_string().contains("exceeds page count"));
+}
+
+#[test]
+fn invalid_page_ranges_never_fall_back_to_printing_everything() {
+    let mut s = two_by_two_pages();
+    for range in json!([0, null, "0", "1-5", "4-2", "1,", "1;", "1,;2", "1;;2", "1; 3–2", "-2", "2-", "1-2-3", "1,abc", "18446744073709551616"])
+        .as_array()
+        .unwrap()
+    {
+        for cmd in ["file.printPreview", "file.print", "file.exportPdf"] {
+            assert!(s.execute(cmd, json!({"pageRange":range})).is_err(), "{cmd}: {range}");
+        }
+    }
+}
+
 /// The colour of each printed page, read from its fill and label; each page's footer must
 /// number it in print order.
 fn printed_colours(s: &mut Session) -> Vec<&'static str> {

@@ -11,6 +11,8 @@ type PrintPdf = Box<dyn Fn(&[u8])>;
 pub struct Services {
     /// Desktop: discover configured printers on a worker.
     pub printers: Option<printing::Discover>,
+    /// Opens the operating system's preferences for an installed print queue.
+    pub printer_preferences: Option<fn(&str) -> std::io::Result<()>>,
     /// Desktop: submit the PDF with the chosen settings on a worker.
     pub print_native: Option<printing::Submit>,
     pub pick_open: Option<Box<dyn Fn() -> Option<String>>>,

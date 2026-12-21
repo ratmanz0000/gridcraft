@@ -496,6 +496,38 @@ fn a_row_number_repeated_after_an_earlier_row_keeps_the_last_rows_cells_and_heig
 }
 
 #[test]
+fn streamed_rows_keep_only_complete_rows_and_their_warnings() {
+    // The second row relies on both the inferred row number and the first row's shared master.
+    // The broken third row would overwrite A1 and issue a warning if committed cell by cell.
+    let body = r#"<sheetData>
+        <row r="1"><c><f t="shared" si="0" ref="A1:A2">B1+1</f><v>7</v></c><c><v>6</v></c></row>
+        <row><c><f t="shared" si="0"/><v>9</v></c><c><v>8</v></c></row>
+        <row><c r="A1"><v>42</v></c><c t="s"><v>99</v></c><!-- "#;
+    let (wb, report) = read_xlsx(&minimal(body, &[], "", "")).unwrap();
+    assert_eq!(a1(&wb), Value::Number(7.0));
+    assert_eq!(value(&wb, "A2"), Value::Number(9.0));
+    assert_eq!(formula(&wb, "A2").as_deref(), Some("B2+1"));
+    assert!(report.warnings.iter().any(|w| w.contains("damaged")));
+    assert!(!report.warnings.iter().any(|w| w.contains("missing shared strings") || w.contains("repeated an address")));
+}
+
+#[test]
+fn streamed_rows_discard_tentative_values_and_warnings_on_late_drop_limit() {
+    // One complete row, then enough cells in out-of-grid rows to exceed the sheet limit
+    // only once the reader reports the dropped cells. Keep each individual row small.
+    let mut body = String::from(r#"<sheetData><row><c><v>42</v></c><c t="s"><v>99</v></c></row>"#);
+    let row = format!(r#"<row r="1048577">{}</row>"#, "<c/>".repeat(10_000));
+    for _ in 0..MAX_XML_NODES.div_ceil(10_000) {
+        body.push_str(&row);
+    }
+    body.push_str("</sheetData>");
+    let (wb, report) = read_xlsx(&minimal(&body, &[], "", "")).unwrap();
+    assert!(wb.sheet(0).unwrap().cells.is_empty());
+    assert!(report.warnings.iter().any(|w| w.contains("damaged: more than")), "{:?}", report.warnings);
+    assert!(!report.warnings.iter().any(|w| w.contains("missing shared strings")));
+}
+
+#[test]
 fn what_was_repeated_before_a_part_turned_out_damaged_is_still_said() {
     // A repeated cell in the first row, then a part that ends inside a comment: the repeat was
     // read in a row before the damage, and the warning says so beside the "damaged" one.

@@ -16,6 +16,7 @@ use crate::{IoError, ReadReport};
 
 /// State shared while reading one package.
 pub struct Ctx<'a> {
+    pub keep_array_cache: bool,
     pub pkg: Package<'a>,
     pub report: ReadReport,
     /// The shared strings by index, `None` for a string that lost all its text at the element cap:
@@ -57,9 +58,12 @@ pub struct Ctx<'a> {
     /// Bytes charged so far for shared formulas expanded into dependent cells (see
     /// [`crate::sheet_read::MAX_SHARED_FORMULA_BYTES`]).
     pub shared_formula_bytes: u64,
+    /// Number of formulas on accepted worksheets, for the workbook-wide tree cache.
+    pub formula_count: usize,
     /// Whether GridCraft calculates a function, when the caller says: cell formulas wrapped by
     /// Google Sheets' export are then read as the formula inside (see [`crate::read_xlsx_with`]).
     pub known_function: Option<&'a dyn Fn(&str) -> bool>,
+    pub functions: crate::FunctionInfo,
     pub(crate) google_sheets_fallbacks: crate::fmla::GoogleSheetsFallbacks,
     /// The code of the workbook's Python cells, from its Python part.
     pub python: crate::python_part::ScriptsIn,
@@ -388,6 +392,8 @@ fn read_workbook_properties(cx: &mut Ctx<'_>, wb: &mut Workbook, xml: &El) {
     }
     wb.date_system = cx.date_system;
     if let Some(c) = xml.child("calcPr") {
+        cx.report.needs_calculation =
+            c.flag("fullCalcOnLoad", false) || c.flag("forceFullCalc", false) || !c.flag("calcCompleted", true) || c.attr_u32("calcId") == Some(0);
         wb.calc.mode = match c.attr("calcMode") {
             Some("manual") => CalcMode::Manual,
             Some("autoNoTable") => CalcMode::AutomaticExceptTables,
@@ -429,11 +435,14 @@ fn remember_imported_chart_tab(wb: &Workbook, active_rel: Option<&str>) {
     }
 }
 
-pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(Workbook, ReadReport), IoError> {
+pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>, keep_array_cache: bool) -> Result<(Workbook, ReadReport), IoError> {
     let functions = opts.functions;
+    let mut profile = crate::open_profile::Profile::start();
     let known_function = opts.known_function;
     let pkg = Package::open(bytes)?;
+    profile.mark("package");
     let mut cx = Ctx {
+        keep_array_cache,
         pkg,
         report: ReadReport::default(),
         sst: vec![],
@@ -456,7 +465,9 @@ pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(W
         sheet_exts_dropped: vec![],
         legacy_formulas: vec![],
         shared_formula_bytes: 0,
+        formula_count: 0,
         known_function,
+        functions,
         google_sheets_fallbacks: Default::default(),
         python: Default::default(),
         chart_parts: vec![],
@@ -484,8 +495,11 @@ pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(W
     let mut wb = Workbook::new();
     wb.sheets.clear();
 
+    profile.mark("metadata");
     read_workbook_styles(&mut cx, &mut wb, &wb_rels)?;
+    profile.mark("styles");
     read_shared_strings(&mut cx, &wb_rels)?;
+    profile.mark("shared_strings");
 
     if let Some(r) = find_rel(&wb_rels, "person").cloned()
         && let Ok(Some(x)) = cx.pkg.read_xml(&r.target)
@@ -528,6 +542,7 @@ pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(W
         // The first of duplicate ids wins, as a linear search would find it.
         rel_by_id.entry(r.id.as_str()).or_insert(r);
     }
+    profile.mark("properties_connections");
     let mut names = SheetNames::default();
     for (i, se) in sheet_els.iter().enumerate() {
         let name = se.attr("name").unwrap_or("").to_string();
@@ -549,7 +564,8 @@ pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(W
         }
         let name = names.unique(&name, i);
         cx.legacy_formulas.clear();
-        let (mut sheet, read_controls) = match crate::sheet_read::read_sheet(&mut cx, &rel.target, &name) {
+        profile.sheet(i + 1);
+        let (mut sheet, read_controls) = match crate::sheet_read::read_sheet(&mut cx, &rel.target, &name, &mut profile) {
             Ok(s) => s,
             Err(IoError::TooLarge(m)) => return Err(IoError::TooLarge(m)),
             Err(e) => {
@@ -558,6 +574,7 @@ pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(W
                 (Sheet::new(name.clone()), Default::default())
             }
         };
+        profile.mark("controls_notes_tables");
         let mut external_pivots = vec![];
         legacy_formulas.push((wb.sheets.len(), std::mem::take(&mut cx.legacy_formulas)));
         match crate::pivot::read_pivots(&mut cx, &mut pivot_caches, &rel.target, &name) {
@@ -579,7 +596,9 @@ pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(W
         };
         file_to_model.push(Some(wb.sheets.len()));
         wb.sheets.push(Arc::new(sheet));
+        profile.mark("pivots_preservation_charts");
     }
+    profile.sheet(0);
     if wb.sheets.is_empty() {
         cx.warn("the workbook has no worksheets; added an empty sheet");
         wb.sheets.push(Arc::new(Sheet::new("Sheet1")));
@@ -687,6 +706,7 @@ pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(W
             Err(e) => cx.warn(format!("macros (VBA project) could not be read and were dropped: {e}")),
         }
     }
+    profile.mark("names_charts_properties");
     let (preserved, custom_properties) =
         kept.workbook(&mut cx, &wb_part, data_model.as_deref(), &wb_xml, &file_to_model, libreoffice_ref_syntax.is_some());
     wb.preserved = preserved;
@@ -699,9 +719,12 @@ pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(W
         cx.warn(w);
     }
     // Calls of LAMBDA names are spelled like the names (the parser upper-cases them).
+    profile.mark("preservation");
     wb.apply_name_call_case();
+    profile.mark("name_case");
     // Legacy formulas read as dynamic-array formulas with Excel's implicit `@`.
     crate::array_formula::apply_legacy(&mut wb, legacy_formulas, functions);
+    profile.mark("legacy_arrays");
     wb.styles = cx.styles;
     wb.phonetics = cx.phonetics;
     if let Some(warning) = cx.google_sheets_fallbacks.warning() {

@@ -273,6 +273,9 @@ fn remap_workbook_external_ordinals(wb: &mut Workbook, remap: &[Option<usize>], 
             match remap_external_formula(&fm.text, remap) {
                 Ok(Some(rewritten)) => {
                     let mut updated = (**fm).clone();
+                    // A parsed reference still contains the old workbook ordinal.
+                    // Invalidate it so evaluation and export use the remapped text.
+                    updated.expr = None;
                     updated.text = rewritten;
                     cell.formula = Some(Arc::new(updated));
                 }

@@ -436,7 +436,20 @@ impl Parser {
     }
 
     fn prefix(&mut self, allow_union: bool) -> Result<Expr, ParseError> {
-        match self.next() {
+        // XLSX can write [1]Rates!A1 without quoting the sheet. Only fold an
+        // adjacent positive ordinal in operand position. Table[1] is consumed
+        // by the word branch below and a separating space means intersection.
+        let mut token = self.next();
+        if let Tok::Struct(ordinal) = &token
+            && let Tok::Sheet(name, last) = self.peek()
+            && self.toks.get(self.i.saturating_sub(1)).is_some_and(|t| t.end == self.pos())
+            && ordinal.bytes().all(|b| b.is_ascii_digit())
+            && ordinal.parse::<usize>().is_ok_and(|n| n > 0)
+        {
+            token = Tok::Sheet(format!("[{ordinal}]{name}"), last.clone());
+            self.i += 1;
+        }
+        match token {
             Tok::Number(n) => Ok(Expr::Number(n)),
             Tok::Text(s) => Ok(Expr::Text(Arc::from(s))),
             Tok::Bool(b) => Ok(Expr::Bool(b)),

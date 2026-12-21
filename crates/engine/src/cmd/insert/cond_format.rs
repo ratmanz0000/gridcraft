@@ -270,6 +270,7 @@ fn cf_rule(rule: &Json, cmd: &str) -> Result<CfRule> {
             Ok(CfRule::ColorScale { stops })
         }
         "dataBar" => Ok(CfRule::DataBar {
+            extended: None,
             min: cf_value_kind(rule.get("min"), CfValueKind::Min, cmd)?,
             max: cf_value_kind(rule.get("max"), CfValueKind::Max, cmd)?,
             color: crate::cmd::format::color_param(rule.get("color")).unwrap_or(Color::rgb(0x63, 0x8E, 0xC6)),
@@ -277,6 +278,7 @@ fn cf_rule(rule: &Json, cmd: &str) -> Result<CfRule> {
             show_value: true,
         }),
         "iconSet" => Ok(CfRule::IconSet {
+            extended: None,
             set: g("set").unwrap_or_else(|| "3TrafficLights1".into()),
             thresholds: vec![],
             reverse: rule.get("reverse").and_then(Json::as_bool).unwrap_or(false),

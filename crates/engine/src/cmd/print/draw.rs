@@ -404,10 +404,23 @@ pub(super) fn draw_block(pg: &mut Page, b: &Block, gridlines: bool, cf: &mut cra
         if merged && gridlines {
             pg.rect_stroke(b.text_x(x, w), y, w, h, (0.35 * b.scale).clamp(0.1, 0.5), [0xB0, 0xB0, 0xB0]);
         }
-        if let Some((frac, rgb, _)) = l.cf.as_ref().and_then(|cf| cf.bar) {
+        if let Some(cf) = &l.cf
+            && let Some((frac, rgb, _)) = cf.bar
+        {
             let pad = 1.5 * b.k;
             let bwid = ((w - 2.0 * pad) * frac.clamp(0.0, 1.0)).max(0.0);
-            pg.fill_rect(b.text_x(x + pad, bwid), y + pad, bwid, (h - 2.0 * pad).max(0.0), rgb);
+            let span = (w - 2. * pad).max(0.);
+            let left = b.text_x(x + pad + span * cf.bar_start, bwid);
+            let height = (h - 2. * pad).max(0.);
+            if bwid > 0. {
+                pg.fill_rect(left, y + pad, bwid, height, rgb);
+                if let Some(c) = cf.bar_outline {
+                    pg.rect_stroke(left, y + pad, bwid, height, b.k, c);
+                }
+            }
+            if let Some((axis, c)) = cf.bar_axis {
+                pg.fill_rect(b.text_x(x + pad + span * axis, b.k), y + pad, b.k, height, c);
+            }
         }
     }
     // Borders.

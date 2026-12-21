@@ -171,6 +171,7 @@ fn sample() -> Workbook {
             ],
         },
         CfRule::DataBar {
+            extended: None,
             min: CfValueKind::Number(0.0),
             max: CfValueKind::Formula("$B$9".into()),
             color: Color::Rgb(0x638EC6),
@@ -178,6 +179,7 @@ fn sample() -> Workbook {
             show_value: false,
         },
         CfRule::IconSet {
+            extended: None,
             set: "3Arrows".into(),
             thresholds: vec![CfValueKind::Percent(0.0), CfValueKind::Percent(33.0), CfValueKind::Percent(67.0)],
             reverse: true,
@@ -1125,7 +1127,7 @@ fn icon_sets_always_write_one_cfvo_per_icon() {
     {
         s.cond_formats.push(CondFormat {
             ranges: vec![rr(&format!("A{}", i + 1))],
-            rule: CfRule::IconSet { set: set.into(), thresholds, reverse: false, show_value: true },
+            rule: CfRule::IconSet { extended: None, set: set.into(), thresholds, reverse: false, show_value: true },
             priority: i as u32 + 1,
             stop_if_true: false,
         });
@@ -1170,15 +1172,14 @@ const X14_CF_SHEET: &str = r#"<sheetData/>
 
 /// Rules in the `x14:conditionalFormattings` extension (such as those referring to other sheets)
 /// carry `xm:f` formulas and an inline `x14:dxf`; their priorities interleave with the main
-/// section's. A data bar's linked extension adds no rule, only the bar's solid fill (its other
-/// settings are skipped with a warning); x14 icon sets are skipped with a warning.
+/// section's. A data bar's linked extension adds no rule, its display options. Standalone icons retain their priority.
 #[test]
 fn x14_conditional_formats_are_read() {
     let (wb, rep) = read_xlsx(&super::minimal(X14_CF_SHEET, &[], "", "")).unwrap();
     let mut cfs = wb.sheet(0).unwrap().cond_formats.clone();
     cfs.sort_by_key(|cf| cf.priority);
-    assert_eq!(cfs.iter().map(|cf| cf.priority).collect::<Vec<_>>(), [1, 2, 3], "{cfs:?}");
-    let [expr, bar, cell] = &cfs[..] else { panic!("{cfs:?}") };
+    assert_eq!(cfs.iter().map(|cf| cf.priority).collect::<Vec<_>>(), [1, 2, 3, 4], "{cfs:?}");
+    let [expr, bar, cell, icons] = &cfs[..] else { panic!("{cfs:?}") };
     assert_eq!(expr.ranges, [rr("A1:A10"), rr("C1")]);
     assert!(expr.stop_if_true);
     match &expr.rule {
@@ -1201,6 +1202,26 @@ fn x14_conditional_formats_are_read() {
         }
         r => panic!("{r:?}"),
     }
+    assert!(matches!(&icons.rule,CfRule::IconSet{set,thresholds,extended:Some(_),..} if set=="3Stars" && thresholds.len()==3));
+    assert!(matches!(&bar.rule,CfRule::DataBar{extended:Some(o),..} if o.auto_min && o.auto_max));
+    assert_eq!(rep.warnings, ["no styles part"]); // The minimal fixture omits styles.xml.
+    let rich = X14_CF_SHEET.replace("<x14:dataBar ",r#"<x14:dataBar border="1" axisPosition="middle" "#)
+    .replace("</x14:dataBar>",r#"<x14:borderColor rgb="FF00FF00"/><x14:negativeFillColor rgb="FFFF0000"/><x14:axisColor rgb="FF555555"/></x14:dataBar>"#)
+    .replace("<x14:iconSet ",r#"<x14:iconSet custom="1" "#)
+    .replace("</x14:iconSet>",r#"<x14:cfIcon iconSet="NoIcons" iconId="0"/><x14:cfIcon iconSet="3Stars" iconId="1"/><x14:cfIcon iconSet="3Triangles" iconId="2"/></x14:iconSet>"#)
+    .replace(r#"type="percent"><xm:f>33"#,r#"type="percent" gte="0"><xm:f>33"#);
+    let (rich_wb, _) = read_xlsx(&super::minimal(&rich, &[], "", "")).unwrap();
+    for book in [&wb, &rich_wb] {
+        let (again, report) = read_xlsx(&write_xlsx(book).unwrap()).unwrap();
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        for cf in &book.sheet(0).unwrap().cond_formats {
+            if matches!(cf.priority, 2 | 4) {
+                assert!(again.sheet(0).unwrap().cond_formats.contains(cf), "{cf:?} vs {:?}", again.sheet(0).unwrap().cond_formats);
+            }
+        }
+    }
+    let bad = X14_CF_SHEET.replace("x14:dataBar", "x14:unknown").replace("x14:iconSet", "x14:unknown");
+    let (_, rep) = read_xlsx(&super::minimal(&bad, &[], "", "")).unwrap();
     // Unsupported x14 kinds still warn, by name; nothing else does.
     assert!(rep.warnings.iter().any(|w| w.contains("\"dataBar\"")), "{:?}", rep.warnings);
     assert!(rep.warnings.iter().any(|w| w.contains("\"iconSet\"")), "{:?}", rep.warnings);
@@ -2137,8 +2158,14 @@ fn solid_data_bar_survives_with_sparklines_and_gradient_neighbours() {
     let mut wb = Workbook::new();
     let s = wb.sheet_mut(0).unwrap();
     s.set_value(at("A1"), Value::Number(1.0));
-    let bar =
-        |gradient: bool, max: CfValueKind| CfRule::DataBar { min: CfValueKind::Min, max, color: Color::Rgb(0x638EC6), gradient, show_value: true };
+    let bar = |gradient: bool, max: CfValueKind| CfRule::DataBar {
+        extended: None,
+        min: CfValueKind::Min,
+        max,
+        color: Color::Rgb(0x638EC6),
+        gradient,
+        show_value: true,
+    };
     let rules = [(true, "A1", CfValueKind::Max), (false, "B1", CfValueKind::Formula("$C$1".into())), (false, "D1:D3", CfValueKind::Number(9.0))];
     for (i, (gradient, range, max)) in rules.into_iter().enumerate() {
         s.cond_formats.push(CondFormat { ranges: vec![rr(range)], rule: bar(gradient, max), priority: i as u32 + 1, stop_if_true: false });

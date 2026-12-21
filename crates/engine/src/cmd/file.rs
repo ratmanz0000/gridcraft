@@ -61,7 +61,14 @@ fn open(s: &mut Session, p: &Json) -> Result<Json> {
             return Ok(json!({"index":i,"alreadyOpen":true}));
         }
         let calc = (prepared.wb.region == s.region() && prepared.wb.write_reservation.is_none()).then_some(prepared.calc);
-        return attach_open(s, p, name, gridcraft_xlsx::Format::Xlsx, prepared.wb, prepared.warnings, calc);
+        let cached = prepared.cached && calc.is_some();
+        let result = attach_open(s, p, name, prepared.format, prepared.wb, prepared.warnings, calc)?;
+        if cached {
+            let doc = s.doc_mut()?;
+            doc.open_cache = std::sync::Arc::downgrade(&doc.wb);
+            doc.open_edits = prepared.repair;
+        }
+        return Ok(result);
     }
     if let Some(bytes) = s.inbox_bytes.take() {
         let name = str_param(p, "name").unwrap_or("Book.xlsx").to_owned();
@@ -85,14 +92,36 @@ fn open(s: &mut Session, p: &Json) -> Result<Json> {
     let format = gridcraft_xlsx::sniff(&bytes);
     #[cfg(not(target_arch = "wasm32"))]
     if s.opening.interactive
-        && format == gridcraft_xlsx::Format::Xlsx
-        && bytes.len() >= 1024 * 1024
+        && (matches!(format, gridcraft_xlsx::Format::Xls | gridcraft_xlsx::Format::Xlsb | gridcraft_xlsx::Format::Ods)
+            || (format == gridcraft_xlsx::Format::Xlsx && bytes.len() >= 1024 * 1024))
         && !s.importing_workbook()
         && str_param(p, "path").is_some()
         && p.as_object().is_some_and(|obj| obj.len() == 1)
     {
-        s.start_import(name, bytes)?;
+        s.start_import(name, bytes, format)?;
         return Ok(json!({"importing":true}));
+    }
+    // Compressed books with hundreds of arrays may be smaller than the
+    // worker threshold. Check their caches before attaching the document.
+    #[cfg(not(target_arch = "wasm32"))]
+    if s.opening.interactive
+        && format == gridcraft_xlsx::Format::Xlsx
+        && let Some(path) = str_param(p, "path")
+    {
+        let _ = gridcraft_model::PIVOT_INDEXER.set(crate::pivot::index_cells);
+        let (mut wb, warnings, reusable) = crate::io::staged_workbook(&name, &bytes, format, |_| {})?;
+        wb.region = s.region();
+        wb.source_dir = crate::io::source_dir(path);
+        wb.source_path = crate::io::source_path(path);
+        let (calc, cached, repair) = crate::opening::prepare_open_calc(&mut wb, format, reusable, |_| {});
+        let prepared = wb.write_reservation.is_none().then_some(calc);
+        let result = attach_open(s, p, name, format, wb, warnings, prepared)?;
+        if cached {
+            let doc = s.doc_mut()?;
+            doc.open_cache = std::sync::Arc::downgrade(&doc.wb);
+            doc.open_edits = repair;
+        }
+        return Ok(result);
     }
     let start = std::env::var_os("GRIDCRAFT_PROFILE").and_then(|_| gridcraft_core::date::unix_now_ms());
     let (wb, warnings) = crate::io::open_bytes_with(&name, &bytes, str_param(p, "password"), bool_param(p, "csvAsText").unwrap_or(false))?;
@@ -177,7 +206,11 @@ fn attach_open(
     let i = s.add_document(doc);
     // The decrypted-workbook notice is for the info bar, not a message box.
     let shown: Vec<&str> = warnings.iter().map(String::as_str).filter(|w| *w != crate::io::DECRYPTED_NOTICE).collect();
-    if !shown.is_empty() {
+    #[cfg(not(target_arch = "wasm32"))]
+    let interactive = s.opening.interactive;
+    #[cfg(target_arch = "wasm32")]
+    let interactive = false;
+    if !interactive && !shown.is_empty() {
         let mut message = shown.iter().take(5).copied().collect::<Vec<_>>().join("\n\n");
         if shown.len() > 5 {
             message.push_str(&format!("\n\n{} additional import warnings.", shown.len() - 5));

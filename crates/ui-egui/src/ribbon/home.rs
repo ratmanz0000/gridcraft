@@ -49,6 +49,26 @@ const ACCOUNTING_SYMBOLS: &[(&str, &str)] = &[
     ("₽ Russian", "_-[$₽-419]* #,##0.00_-;-[$₽-419]* #,##0.00_-;_-[$₽-419]* \"-\"??_-;_-@_-"),
 ];
 
+fn border_menu(app: &mut SheetApp, ui: &mut Ui, prefix: &str) {
+    for (label, preset) in BORDER_MENU {
+        let item = crate::border_preview::preset_button(ui, app.ui.language.tr(label), preset);
+        if let Some(sequence) = keytip_table::item_letter_with(prefix, "home.borders", &json!({"preset": preset})) {
+            keytip(app, ui, sequence, egui::pos2(item.rect.right() - 10.0, item.rect.center().y));
+        }
+        if item.clicked() {
+            act(app, "home.borders", json!({"preset": preset}));
+        }
+    }
+    ui.separator();
+    let more = ui.button(app.ui.language.tr("More Borders…"));
+    if let Some(sequence) = keytip_table::item_letter(prefix, "dialog:formatCells") {
+        keytip(app, ui, sequence, egui::pos2(more.rect.right() - 10.0, more.rect.center().y));
+    }
+    if more.clicked() {
+        app.open_dialog("formatCells", json!({"tab": "Border"}));
+    }
+}
+
 fn paste_menu(app: &mut SheetApp, ui: &mut Ui) {
     let (paste, paste_arrow) = big_split_button(ui, Icon::Paste, "Paste", "Paste");
     for sequence in
@@ -112,29 +132,32 @@ pub(super) fn home(app: &mut SheetApp, ui: &mut Ui) {
     // Clipboard
     paste_menu(app, ui);
     ui.vertical(|ui| {
-        let __k = icon_button(ui, Icon::Cut, t.text, "Cut", vec2(26.0, 23.0));
-        control_keytip(app, ui, &__k, "edit.cut");
-        if __k.clicked() {
-            app.copy_to_clipboard(ui.ctx(), "edit.cut");
-        }
-        let __k = icon_button(ui, Icon::Copy, t.text, "Copy", vec2(26.0, 23.0));
-        control_keytip(app, ui, &__k, "edit.copy");
-        if __k.clicked() {
-            app.copy_to_clipboard(ui.ctx(), "edit.copy");
-        }
-        let fp_on = app.session.format_painter.is_some();
-        let fp = toggle_button(ui, Icon::Brush, fp_on, "Format Painter (double-click to keep it on)");
-        fp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), fp_on, "Format Painter"));
-        control_keytip(app, ui, &fp, "edit.formatPainter");
-        if fp.double_clicked() {
-            act(app, "edit.formatPainter", json!({"sticky": true}));
-        } else if fp.clicked() {
-            if fp_on {
-                app.session.format_painter = None;
-            } else {
-                act(app, "edit.formatPainter", json!({}));
+        ui.spacing_mut().item_spacing = vec2(2., 2.);
+        ui.horizontal(|ui| super::title_bar::file_actions(app, ui, 24.));
+        ui.horizontal(|ui| super::title_bar::history_actions(app, ui, 24.));
+        ui.horizontal(|ui| {
+            let lang = app.ui.language;
+            for (icon, label, id) in [(Icon::Cut, "Cut", "edit.cut"), (Icon::Copy, "Copy", "edit.copy")] {
+                let button = icon_button(ui, icon, t.text, label, vec2(26., 24.)).accessible_name(lang.tr(label));
+                control_keytip(app, ui, &button, id);
+                if button.clicked() {
+                    app.copy_to_clipboard(ui.ctx(), id);
+                }
             }
-        }
+            let fp_on = app.session.format_painter.is_some();
+            let fp = toggle_button(ui, Icon::Brush, fp_on, "Format Painter (double-click to keep it on)");
+            fp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), fp_on, lang.tr("Format Painter")));
+            control_keytip(app, ui, &fp, "edit.formatPainter");
+            if fp.double_clicked() {
+                act(app, "edit.formatPainter", json!({"sticky":true}));
+            } else if fp.clicked() {
+                if fp_on {
+                    app.session.format_painter = None;
+                } else {
+                    act(app, "edit.formatPainter", json!({}));
+                }
+            }
+        });
     });
     sep(ui);
     // Font
@@ -192,35 +215,23 @@ pub(super) fn home(app: &mut SheetApp, ui: &mut Ui) {
                 .map_or(app.grid.last_border.as_str(), |(label, _)| *label);
             let border_state = app.ui.language.tr(border_state).to_owned();
             let (b, ba) = crate::widgets::split_button_with_icon(ui, None, "Borders", Some(&border_state), |painter, rect, color| {
+                // Give a single edge (the default bottom line) a cell for context.
+                if app.grid.last_border != "none" {
+                    painter.rect_stroke(rect.shrink(1.), 0., egui::Stroke::new(1., t.text_disabled), egui::StrokeKind::Inside);
+                }
                 crate::border_preview::paint_preset_icon(painter, rect, &app.grid.last_border, color);
             });
             control_keytip(app, ui, &ba, "home.borders");
             if b {
                 act(app, "home.borders", json!({"preset": app.grid.last_border.clone()}));
             }
-            ba.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Border presets"));
+            ba.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), app.ui.language.tr("Border presets")));
             // Alt, H, B opens the menu with each item's letter, as Excel's does (#2964); a letter
             // or Esc changes the prefix, which closes it again (`ribbon_keys`).
             let prefix = app.keytips.prefix().unwrap_or_default().to_owned();
             let keyed = keytip_table::opens_menu(&prefix, "home.borders");
             egui::Popup::menu(&ba).open_memory(popup_command(keyed, ba.clicked())).show(|ui| {
-                for (label, preset) in BORDER_MENU {
-                    let item = crate::border_preview::preset_button(ui, label, preset);
-                    if let Some(sequence) = keytip_table::item_letter_with(&prefix, "home.borders", &json!({"preset": preset})) {
-                        keytip(app, ui, sequence, egui::pos2(item.rect.right() - 10.0, item.rect.center().y));
-                    }
-                    if item.clicked() {
-                        act(app, "home.borders", json!({"preset": preset}));
-                    }
-                }
-                ui.separator();
-                let more = ui.button("More Borders…");
-                if let Some(sequence) = keytip_table::item_letter(&prefix, "dialog:formatCells") {
-                    keytip(app, ui, sequence, egui::pos2(more.rect.right() - 10.0, more.rect.center().y));
-                }
-                if more.clicked() {
-                    app.open_dialog("formatCells", json!({"tab": "Border"}));
-                }
+                border_menu(app, ui, &prefix);
             });
             let fill = app.grid.last_fill.clone();
             let fill_c = gridcraft_engine::model::Color::from_hex(&fill).and_then(|c| c.resolve(&Default::default())).map(theme::color32);
@@ -262,6 +273,30 @@ pub(super) fn home(app: &mut SheetApp, ui: &mut Ui) {
                         ui.close();
                     }
                 });
+        });
+        // Three 24-point rows and two gaps fit the ribbon's 76-point inner height.
+        // Keep long translations from pushing the alignment group to the right.
+        let row_width = ui.min_rect().width();
+        ui.horizontal(|ui| {
+            let width = (row_width - ui.spacing().item_spacing.x) * 0.5;
+            let lang = app.ui.language;
+            let quick = |ui: &mut Ui, icon, key: &str| {
+                let label = lang.tr(key);
+                let text = egui::RichText::new(label).font(theme::ui_font(12.5));
+                let button = egui::Button::new((crate::icons::button_icon(icon, 16.), text)).truncate();
+                ui.add_sized([width, 24.], button).accessible_name(label).on_hover_text(label)
+            };
+            if quick(ui, Icon::Format, "Format Cells…").clicked() {
+                app.open_dialog("formatCells", json!({}));
+            }
+            let label = lang.tr("Borders");
+            let icon = egui::Atom::paint(vec2(16., 16.), |ui, args| {
+                crate::border_preview::paint_preset_icon(ui.painter(), args.rect, &app.grid.last_border, args.fallback_text_color);
+            });
+            let text = egui::RichText::new(label).font(theme::ui_font(12.5));
+            let button = egui::Button::new((icon, text, crate::icons::button_icon(Icon::Chevron, 12.))).truncate();
+            let menu = ui.add_sized([width, 24.], button).accessible_name(label).on_hover_text(lang.tr("Border presets"));
+            egui::Popup::menu(&menu).show(|ui| border_menu(app, ui, ""));
         });
     });
     sep(ui);

@@ -109,16 +109,19 @@ pub enum PrintScope {
     EntireWorkbook,
     /// The selected cells of the active sheet.
     Selection,
+    /// Explicit A1 addresses on the active sheet, independent of the selection.
+    CellRange,
 }
 
 impl PrintScope {
-    const ALL: [PrintScope; 3] = [PrintScope::ActiveSheets, PrintScope::EntireWorkbook, PrintScope::Selection];
+    const ALL: [PrintScope; 4] = [PrintScope::ActiveSheets, PrintScope::EntireWorkbook, PrintScope::Selection, PrintScope::CellRange];
 
     fn label(self) -> &'static str {
         match self {
             PrintScope::ActiveSheets => "Print Active Sheets",
             PrintScope::EntireWorkbook => "Print Entire Workbook",
             PrintScope::Selection => "Print Selection",
+            PrintScope::CellRange => "Print cell range",
         }
     }
 }
@@ -143,6 +146,8 @@ pub struct Backstage {
     text_edit_focused: bool,
     /// Print: what to print (the Settings menu's first choice).
     pub print_scope: PrintScope,
+    print_cells: String,
+    print_pages: String,
     /// Print: temporary scaling override, independent of the preview zoom.
     pub fit_axis: &'static str,
     /// Print: the previewed page (0-based).
@@ -175,6 +180,8 @@ impl Backstage {
             props: Default::default(),
             text_edit_focused: false,
             print_scope: PrintScope::ActiveSheets,
+            print_cells: String::new(),
+            print_pages: String::new(),
             fit_axis: "",
             preview_page: 0,
             print_options: print::Options::default(),

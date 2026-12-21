@@ -46,73 +46,116 @@ use view::view;
 pub const TABS: &[&str] = &["Home", "Insert", "Draw", "Page Layout", "Formulas", "Data", "Review", "View", "Automate"];
 const _: () = assert!(TITLE_CONTROL_H < TITLE_BAR_H, "title-bar controls keep a margin above and below");
 
-/// Draws the ribbon tabs and the active tab's horizontally scrollable card, resetting an unavailable contextual tab to Home.
+/// Shared by the desktop title row and hosts without a custom title bar.
+fn tab_strip(app: &mut SheetApp, ui: &mut Ui, height: f32) {
+    let t = Tokens::get(ui.ctx());
+    let collapsed = app.ui.ribbon_collapsed;
+    ui.spacing_mut().item_spacing.x = 2.;
+    if app.chrome.file_tab {
+        file_menu(app, ui);
+    }
+    let ctx_tabs = contextual_tabs(app);
+    let tabs: Vec<_> = TABS
+        .iter()
+        .chain(&ctx_tabs)
+        .map(|&tab| {
+            let label = app.ui.language.tr_tab(tab);
+            let width = ui.painter().layout_no_wrap(label.to_owned(), theme::ui_bold(13.), t.text).size().x.ceil() + 14.;
+            (tab, width)
+        })
+        .collect();
+    let available = ui.available_width();
+    let overflow = tabs.iter().map(|(_, w)| w + 2.).sum::<f32>() > available;
+    let mut remaining = if overflow { available - 30. } else { available };
+    let mut hidden = Vec::new();
+    let mut reserve = tabs.iter().find(|(tab, _)| *tab == app.ui.ribbon_tab).map_or(0., |(_, w)| w + 2.);
+    if reserve > remaining {
+        reserve = 0.;
+    }
+    for (tab, width) in tabs {
+        if tab == app.ui.ribbon_tab {
+            reserve = 0.;
+        }
+        if width + 2. + reserve > remaining {
+            hidden.push(tab);
+            continue;
+        }
+        remaining -= width + 2.;
+        let active = app.ui.ribbon_tab == tab;
+        let contextual = ctx_tabs.contains(&tab);
+        let label = app.ui.language.tr_tab(tab);
+        let (r, resp) = ui.allocate_exact_size(vec2(width, height.min(30.)), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, label));
+        if resp.has_focus() {
+            ui.painter().rect_stroke(r, 4., Stroke::new(1., t.accent), StrokeKind::Inside);
+        }
+        if resp.hovered() && !active {
+            ui.painter().rect_filled(r.shrink2(vec2(2.0, 4.0)), 5.0, t.hover);
+        }
+        let color = if contextual {
+            t.accent
+        } else if active {
+            t.text
+        } else {
+            t.text_dim
+        };
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, label, if active { theme::ui_bold(13.) } else { theme::ui_font(13.) }, color);
+        if active {
+            let ul = Rect::from_center_size(pos2(r.center().x, r.bottom() - 3.0), vec2((width - 12.).clamp(20.0, 40.0), 3.0));
+            ui.painter().rect_filled(ul, 1.5, t.accent);
+        }
+        if resp.clicked() {
+            if active && !collapsed {
+                app.ui.ribbon_collapsed = true;
+            } else {
+                app.ui.ribbon_tab = tab.to_string();
+                app.ui.ribbon_collapsed = false;
+            }
+        }
+        if resp.double_clicked() {
+            app.ui.ribbon_collapsed = !collapsed;
+        }
+        if app.keytips.prefix() == Some("")
+            && let Some(sequence) = keytip_table::tab_sequence(tab)
+        {
+            keytip(app, ui, sequence, pos2(r.center().x, r.bottom() - 1.0));
+        }
+    }
+    if !hidden.is_empty() {
+        let lang = app.ui.language;
+        let more = icon_button(ui, Icon::Chevron, t.text, "More tabs", vec2(26., height.min(26.))).accessible_name(lang.tr("More tabs"));
+        egui::Popup::menu(&more).show(|ui| {
+            for tab in hidden {
+                let label = lang.tr_tab(tab);
+                if ui.selectable_label(tab == app.ui.ribbon_tab, label).clicked() {
+                    app.ui.ribbon_tab = tab.to_owned();
+                    app.ui.ribbon_collapsed = false;
+                    ui.close();
+                }
+            }
+        });
+    }
+}
+
+/// Desktop tabs share the title bar; the browser draws its own tab row.
 pub fn show(app: &mut SheetApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let collapsed = app.ui.ribbon_collapsed;
-    let h = if collapsed { 34.0 } else { 34.0 + 92.0 };
-    // A contextual tab exists only while its object is selected (Excel hides Table Design once the
-    // cell leaves the table); a remembered one that is gone would draw an empty ribbon.
+    let separate = !app.chrome.title_bar;
+    let h = if separate { 34. } else { 0. } + if collapsed { 0. } else { 94. };
     if CONTEXTUAL_TABS.contains(&app.ui.ribbon_tab.as_str()) && !contextual_tabs(app).contains(&app.ui.ribbon_tab.as_str()) {
         app.ui.ribbon_tab = "Home".to_string();
+    }
+    if !separate && collapsed {
+        return;
     }
     egui::Panel::top("ribbon")
         .exact_size(h)
         .frame(egui::Frame::NONE.fill(t.window).inner_margin(egui::Margin { left: 10, right: 10, top: 0, bottom: 6 }))
         .show(ui, |ui| {
-            // Tabs row.
-            let tabs_rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 32.0));
-            ui.scope_builder(egui::UiBuilder::new().max_rect(tabs_rect), |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    ui.add_space(8.0);
-                    if app.chrome.file_tab {
-                        file_menu(app, ui);
-                    }
-                    let mut tabs: Vec<&str> = TABS.to_vec();
-                    let ctx_tabs = contextual_tabs(app);
-                    tabs.extend(ctx_tabs.iter());
-                    for tab in tabs {
-                        let active = app.ui.ribbon_tab == tab;
-                        let contextual = ctx_tabs.contains(&tab);
-                        let font = theme::ui_font(13.5);
-                        let label = app.ui.language.tr_tab(tab);
-                        let tw = ui.painter().layout_no_wrap(label.to_string(), font.clone(), t.text).size().x;
-                        let (r, resp) = ui.allocate_exact_size(vec2(tw + 22.0, 30.0), Sense::click());
-                        if resp.hovered() && !active {
-                            ui.painter().rect_filled(r.shrink2(vec2(2.0, 4.0)), 5.0, t.hover);
-                        }
-                        let color = if contextual {
-                            t.accent
-                        } else if active {
-                            t.text
-                        } else {
-                            t.text_dim
-                        };
-                        ui.painter().text(r.center(), Align2::CENTER_CENTER, label, if active { theme::ui_bold(13.5) } else { font }, color);
-                        if active {
-                            let ul = Rect::from_center_size(pos2(r.center().x, r.bottom() - 3.0), vec2(tw.clamp(20.0, 40.0), 3.0));
-                            ui.painter().rect_filled(ul, 1.5, t.accent);
-                        }
-                        if resp.clicked() {
-                            if active && !collapsed {
-                                app.ui.ribbon_collapsed = true;
-                            } else {
-                                app.ui.ribbon_tab = tab.to_string();
-                                app.ui.ribbon_collapsed = false;
-                            }
-                        }
-                        if resp.double_clicked() {
-                            app.ui.ribbon_collapsed = !collapsed;
-                        }
-                        if app.keytips.prefix() == Some("")
-                            && let Some(sequence) = keytip_table::tab_sequence(tab)
-                        {
-                            keytip(app, ui, sequence, pos2(r.center().x, r.bottom() - 1.0));
-                        }
-                    }
-                });
-            });
+            if separate {
+                ui.horizontal(|ui| tab_strip(app, ui, 32.));
+            }
             if collapsed {
                 return;
             }

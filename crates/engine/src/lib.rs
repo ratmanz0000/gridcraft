@@ -192,6 +192,10 @@ pub enum Mode {
 
 #[derive(Clone, Debug)]
 pub struct DocState {
+    #[cfg(not(target_arch = "wasm32"))]
+    open_cache: std::sync::Weak<Workbook>,
+    #[cfg(not(target_arch = "wasm32"))]
+    open_edits: Vec<gridcraft_calc::Key>,
     pub wb: Arc<Workbook>,
     pub calc: Calc,
     pub selection: Selection,
@@ -388,6 +392,10 @@ impl DocState {
             sel.expand_merges(sh);
         }
         DocState {
+            #[cfg(not(target_arch = "wasm32"))]
+            open_cache: std::sync::Weak::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            open_edits: Vec::new(),
             saved: wb.clone(),
             wb,
             calc,
@@ -1002,7 +1010,27 @@ impl Session {
     pub fn execute(&mut self, id: &str, params: Json) -> Result<Json> {
         let (spec, query) = self.prepare_command(id)?;
         #[cfg(not(target_arch = "wasm32"))]
-        if matches!(id, "file.save" | "file.saveAs" | "file.saveBytes" | "file.exportCsv" | "file.exportHtml" | "file.exportPdf" | "file.print") {
+        if matches!(
+            id,
+            "file.save"
+                | "file.saveAs"
+                | "file.saveBytes"
+                | "file.exportCsv"
+                | "file.exportHtml"
+                | "file.exportPdf"
+                | "file.print"
+                | "formulas.tracePrecedents"
+                | "formulas.traceDependents"
+                | "formulas.traceError"
+                | "formulas.selectPrecedents"
+                | "formulas.selectDependents"
+                | "formulas.errorChecking"
+                | "data.goalSeek"
+                | "data.scenarioSummary"
+                | "data.dataTable"
+                | "data.solver"
+                | "data.solverReport"
+        ) {
             self.finish_open_for_output()?;
         }
         // Independent preference commands during a paused debug run must survive

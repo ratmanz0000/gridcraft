@@ -1,10 +1,8 @@
+use crate::icons::{Icon, button_icon};
 use craft_ui::patterns::form_dialogs::{PreviewPane, PreviewZoom};
 use gridcraft_engine::cf::CfCache;
 
-use super::{
-    Align2, Backstage, Icon, Json, Outcome, PrintScope, Rect, Sense, SheetApp, Stroke, StrokeKind, Tokens, Ui, dim, json, pos2, square_button, theme,
-    vec2,
-};
+use super::{Align2, Backstage, Json, Outcome, PrintScope, Rect, Sense, SheetApp, Stroke, StrokeKind, Tokens, Ui, dim, json, pos2, theme, vec2};
 
 /// Builds the print scope and fit-to-page parameters, caches `file.printPreview` per document revision/options, and draws page thumbnails with navigation plus the print settings and Print action.
 pub(super) fn print(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &mut Outcome) {
@@ -17,64 +15,169 @@ pub(super) fn print(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &m
     let mut params = json!({"sheets": if bs.print_scope == PrintScope::EntireWorkbook { "all" } else { "active" }});
     // The selection is not part of the document revision, so it goes in the preview's key.
 
-    if bs.print_scope == PrintScope::Selection
-        && let Some(d) = app.session.active()
-    {
-        let selection = d.selection.a1();
-        params["range"] = json!(selection);
+    let Some(doc) = app.session.active() else { return };
+    let selection = doc.selection.a1();
+    match bs.print_scope {
+        PrintScope::Selection => params["range"] = json!(selection),
+        PrintScope::CellRange => params["range"] = json!(bs.print_cells.trim()),
+        _ => {}
+    }
+    if !bs.print_pages.trim().is_empty() {
+        params["pageRange"] = json!(bs.print_pages.trim());
     }
     if !bs.fit_axis.is_empty() {
         params["fitAxis"] = json!(bs.fit_axis);
     }
-    let Some(doc) = app.session.active() else { return };
     let sheet = doc.wb.active_sheet();
     let settings = doc.wb.active().map(|sh| &sh.print);
     let base = settings.map_or([18., 18., 19., 19., 8., 8.], |st| st.margins.map(|x| (x * 25.4).clamp(0., 508.)));
     let center = settings.map_or([false; 2], |st| [st.center_h, st.center_v]);
     bs.print_options.params(&mut params);
     let key = (uid, revision, sheet, params.clone());
-    if bs.preview.as_ref().is_none_or(|(k, _)| *k != key) {
-        let preview = app.session.run("file.printPreview", params.clone()).unwrap_or(Json::Null);
+    // Move guides immediately, paginate once the pointer is released.
+    let dragging = std::mem::take(&mut bs.print_options.dragging) && ui.input(|i| i.pointer.primary_down());
+    if bs.preview.as_ref().is_none_or(|(k, _)| *k != key && !(dragging && (k.0, k.1, k.2) == (uid, revision, sheet))) {
+        let preview = if bs.print_scope == PrintScope::CellRange
+            && bs.print_cells.split(',').any(|part| part.contains('!') || gridcraft_engine::core::RangeRef::parse(part.trim()).is_none())
+        {
+            // An empty custom range must never fall back to the whole sheet.
+            json!({"error":"Enter cell ranges on the active sheet, for example A1:F30,D40:F60."})
+        } else {
+            match app.session.run("file.printPreview", params.clone()) {
+                Ok(preview) => preview,
+                Err(error) if error.contains("pageRange") => {
+                    // Keep the document visible for reference. Never submit this fallback for printing.
+                    let mut all = params.clone();
+                    if let Some(obj) = all.as_object_mut() {
+                        obj.remove("pageRange");
+                    }
+                    let mut preview = app.session.run("file.printPreview", all).unwrap_or_else(|_| json!({}));
+                    preview["error"] = json!(if error.contains("exceeds page count") {
+                        "Page outside the printable range."
+                    } else {
+                        "Check the page numbers. Example: 1–3; 5, 7."
+                    });
+                    preview
+                }
+                Err(error) => json!({"error": error}),
+            }
+        };
         bs.preview = Some((key, preview));
     }
     let pages = bs.preview.as_ref().and_then(|(_, p)| p.get("pageList")).and_then(Json::as_array).map_or(&[][..], Vec::as_slice);
+    let preview = bs.preview.as_ref().map(|(_, p)| p);
+    let total = preview.and_then(|p| p["totalPages"].as_u64()).unwrap_or(pages.len() as u64);
+    let error = preview.and_then(|p| p["error"].as_str());
+    let valid = !pages.is_empty() && error.is_none() && !dragging;
     ui.horizontal_top(|ui| {
         let width = (ui.available_width() * 0.45).clamp(260.0, 380.0);
         ui.allocate_ui_with_layout(vec2(width, ui.available_height()), egui::Layout::top_down(egui::Align::Min), |ui| {
-            egui::ScrollArea::vertical().id_salt("print_settings").show(ui, |ui| {
-                ui.set_width((width - 24.0).max(224.0));
-                ui.spacing_mut().item_spacing.y = 7.0;
-                if let Some(discover) = &app.services.printers {
-                    crate::printing::show(&mut app.printing, ui, discover, |label| lang.tr(label).to_owned());
-                }
-                let can_print = app.services.print_native.is_none() || app.printing.ready();
-                if ui.add_enabled_ui(can_print, |ui| square_button(ui, Icon::Print, lang.tr("Print"))).inner.clicked()
-                    && app.commit_edit(0, 0, false, false)
-                {
+            let panel = (width - 24.).max(224.);
+            let can_print = valid && (app.services.print_native.is_none() || app.printing.ready());
+            ui.horizontal_wrapped(|ui| {
+                let gap = ui.spacing().item_spacing.x;
+                let half = (panel - gap) / 2.;
+                let font = egui::TextStyle::Button.resolve(ui.style());
+                let side = font.size.max(18.);
+                let pdf = lang.tr("Save as PDF…");
+                let label_width = ui.painter().layout_no_wrap(pdf.to_owned(), font, t.text).size().x;
+                let width = if label_width + side + gap + 2. * ui.spacing().button_padding.x > half { panel } else { half };
+                let ink = t.on_accent;
+                let glyph = egui::Atom::paint(vec2(side, side), move |ui, args| crate::icons::paint(ui.painter(), args.rect, Icon::Print, ink));
+                let print = egui::Button::new((glyph, egui::RichText::new(lang.tr("Print")).strong().color(ink))).fill(t.accent).corner_radius(5.);
+                if ui.add_enabled(can_print, print.min_size(vec2(width, 34.))).clicked() && app.commit_edit(0, 0, false, false) {
                     app.print_now(params.clone());
                     out.close = app.services.print_native.is_none();
                 }
-                if ui.button(lang.tr("Save as PDF…")).clicked() {
+                if ui
+                    .add_enabled(
+                        valid,
+                        egui::Button::new((button_icon(Icon::ExportPdf, side), pdf)).fill(t.hover).corner_radius(5.).min_size(vec2(width, 34.)),
+                    )
+                    .clicked()
+                {
                     app.run_or_alert("file.exportPdf", params.clone());
                 }
-                ui.separator();
-                ui.strong(lang.tr("Print What"));
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().id_salt("print_settings").show(ui, |ui| {
+                ui.set_width(panel);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.visuals_mut().widgets.inactive.weak_bg_fill = t.input_bg;
+                ui.visuals_mut().widgets.inactive.bg_fill = t.input_bg;
+                section(ui, Icon::Sheet, lang.tr("Print What"));
+                let scope_label = |scope: PrintScope| {
+                    let mut label = lang.tr(scope.label()).to_owned();
+                    if scope == PrintScope::Selection {
+                        label.push_str(" · ");
+                        label.push_str(&selection);
+                    }
+                    label
+                };
                 egui::ComboBox::from_id_salt("backstage_print_scope")
                     .width(ui.available_width())
                     .truncate()
-                    .selected_text(lang.tr(bs.print_scope.label()))
+                    .selected_text(scope_label(bs.print_scope))
                     .show_ui(ui, |ui| {
                         for scope in PrintScope::ALL {
-                            if ui.selectable_label(bs.print_scope == scope, lang.tr(scope.label())).clicked() {
+                            if ui.add(egui::Button::selectable(bs.print_scope == scope, scope_label(scope)).truncate()).clicked() {
+                                if scope == PrintScope::CellRange && bs.print_cells.is_empty() {
+                                    bs.print_cells.clone_from(&selection);
+                                }
                                 bs.print_scope = scope;
                                 bs.preview_page = 0;
+                                ui.ctx().request_repaint();
                             }
                         }
                     })
                     .response
                     .accessible_name(lang.tr("Print What"));
-                ui.add_space(8.0);
-                ui.strong(lang.tr("Scaling"));
+                ui.columns(2, |columns| {
+                    let cells = &mut columns[0];
+                    let label = cells.label(lang.tr("Cells"));
+                    let mut draft = match bs.print_scope {
+                        PrintScope::Selection => selection.clone(),
+                        PrintScope::CellRange => bs.print_cells.clone(),
+                        _ => String::new(),
+                    };
+                    if cells
+                        .add(egui::TextEdit::singleline(&mut draft).hint_text("A1:F30,D40:F60").desired_width(f32::INFINITY))
+                        .labelled_by(label.id)
+                        .changed()
+                    {
+                        bs.print_cells = draft;
+                        bs.print_scope = PrintScope::CellRange;
+                        bs.preview_page = 0;
+                        cells.ctx().request_repaint();
+                    }
+                    let numbers = &mut columns[1];
+                    let label = numbers.label(lang.tr("Pages"));
+                    if numbers
+                        .add(egui::TextEdit::singleline(&mut bs.print_pages).hint_text(lang.tr("All pages · 1–3; 5, 7")).desired_width(f32::INFINITY))
+                        .labelled_by(label.id)
+                        .changed()
+                    {
+                        bs.preview_page = 0;
+                        numbers.ctx().request_repaint();
+                    }
+                });
+                if total > 0 {
+                    ui.label(lang.tr_fill("Total pages: {count}", &[("count", &total.to_string())]));
+                }
+                if let Some(message) = error {
+                    ui.colored_label(t.danger, lang.tr_error(message));
+                } else if !bs.print_pages.trim().is_empty() {
+                    ui.label(format!("{} · {}", lang.tr("Selected pages"), pages.len()));
+                }
+                ui.separator();
+                if let Some(discover) = &app.services.printers
+                    && let Err(error) =
+                        crate::printing::show(&mut app.printing, ui, discover, app.services.printer_preferences, |label| lang.tr(label).to_owned())
+                {
+                    app.alert(format!("{} {error}", lang.tr("Could not open printer settings.")));
+                }
+                ui.separator();
+                section(ui, Icon::Zoom, lang.tr("Scaling"));
                 let modes = [
                     ("", "Use Page Setup"),
                     ("sheet", "Fit Sheet on One Page"),
@@ -95,13 +198,11 @@ pub(super) fn print(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &m
                     })
                     .response
                     .accessible_name(lang.tr("Scaling"));
-                ui.add_space(8.0);
-                ui.separator();
-                bs.print_options.controls(ui, base, center);
-                ui.separator();
                 if ui.link(lang.tr("Page Setup…")).clicked() {
                     app.open_dialog("pageSetup", json!({}));
                 }
+                ui.separator();
+                bs.print_options.controls(ui, base, center);
             });
         });
         ui.add_space(24.0);
@@ -147,8 +248,8 @@ pub(super) fn print(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &m
                 }
                 let text = lang
                     .tr("Page {page} of {pages}")
-                    .replace("{page}", &(bs.preview_page + 1).to_string())
-                    .replace("{pages}", &pages.len().to_string());
+                    .replace("{page}", &page["page"].as_u64().unwrap_or(bs.preview_page as u64 + 1).to_string())
+                    .replace("{pages}", &total.to_string());
                 ui.label(text);
                 if ui.add_enabled(bs.preview_page < last, egui::Button::new("▶")).on_hover_text(lang.tr("Next page")).clicked() {
                     bs.preview_page = (bs.preview_page + 1).min(last);
@@ -308,6 +409,7 @@ pub(super) struct Options {
     heights: [f32; 2],
     center: [Option<bool>; 2],
     hide_guides: bool,
+    dragging: bool,
     custom: bool,
 }
 
@@ -318,16 +420,26 @@ const PRESETS: [(&str, [f32; 6]); 4] = [
     ("No margins", [0.; 6]),
 ];
 
-fn measure(ui: &mut Ui, label: &str, value: &mut f32, max: f32) -> bool {
-    let lang = crate::i18n::current(ui.ctx());
+fn section(ui: &mut Ui, icon: Icon, label: &str) {
     ui.horizontal(|ui| {
-        let name = ui.label(lang.tr(label));
-        let changed =
-            ui.add_sized([80., 26.], egui::DragValue::new(value).speed(0.5).fixed_decimals(1).range(0.0..=max)).labelled_by(name.id).changed();
-        ui.label(lang.tr("mm"));
-        changed
-    })
-    .inner
+        let (rect, _) = ui.allocate_exact_size(vec2(17., 17.), Sense::hover());
+        crate::icons::paint(ui.painter(), rect, icon, Tokens::get(ui.ctx()).accent);
+        ui.strong(label);
+    });
+}
+
+fn measures(ui: &mut Ui, labels: [&str; 2], values: &mut [f32], limits: [f32; 2]) -> bool {
+    let lang = crate::i18n::current(ui.ctx());
+    let mut changed = false;
+    ui.columns(2, |columns| {
+        for (i, col) in columns.iter_mut().enumerate() {
+            let name = col.label(lang.tr(labels[i]));
+            let input =
+                egui::DragValue::new(&mut values[i]).speed(0.5).fixed_decimals(1).range(0.0..=limits[i]).suffix(format!(" {}", lang.tr("mm")));
+            changed |= col.add_sized([col.available_width(), 26.], input).labelled_by(name.id).changed();
+        }
+    });
+    changed
 }
 
 impl Options {
@@ -347,7 +459,7 @@ impl Options {
 
     fn controls(&mut self, ui: &mut Ui, base: [f32; 6], center: [bool; 2]) {
         let lang = crate::i18n::current(ui.ctx());
-        ui.strong(lang.tr("Margins"));
+        section(ui, Icon::Margins, lang.tr("Margins"));
         let mut mm = self.margins.unwrap_or(base);
         let selected = if self.custom {
             "Custom margins"
@@ -376,20 +488,14 @@ impl Options {
             })
             .response
             .accessible_name(lang.tr("Margins"));
-        let mut edited = false;
-        for (i, label) in [(2, "From top"), (3, "From bottom"), (0, "Left"), (1, "Right")] {
-            edited |= measure(ui, label, &mut mm[i], 508.);
-        }
+        let mut edited = measures(ui, ["From top", "From bottom"], &mut mm[2..4], [508.; 2]);
+        edited |= measures(ui, ["Left", "Right"], &mut mm[..2], [508.; 2]);
         ui.collapsing(lang.tr("Headers and footers"), |ui| {
-            ui.label(lang.tr("Distance from edge"));
-            for (i, label) in [(4, "Header"), (5, "Footer")] {
-                let limit = mm[i - 2];
-                edited |= measure(ui, label, &mut mm[i], limit);
-            }
-            ui.label(lang.tr("Height (0 = automatic)"));
-            for (height, label) in self.heights.iter_mut().zip(["Header", "Footer"]) {
-                edited |= measure(ui, label, height, 508.);
-            }
+            let limits = [mm[2], mm[3]];
+            ui.strong(lang.tr("Distance from edge"));
+            edited |= measures(ui, ["Header", "Footer"], &mut mm[4..], limits);
+            ui.strong(lang.tr("Height (0 = automatic)"));
+            edited |= measures(ui, ["Header", "Footer"], &mut self.heights, [508.; 2]);
         });
         if edited {
             for i in 0..2 {
@@ -417,6 +523,9 @@ impl Options {
     fn guides(&mut self, ui: &mut Ui, rect: Rect, page: &Json, scale: f32, t: &Tokens) {
         let px = scale * 72. / 25.4;
         let mut mm: [f32; 6] = std::array::from_fn(|i| page["marginsPt"][i].as_f64().unwrap_or_default() as f32 * 25.4 / 72.);
+        if let Some(current) = self.margins {
+            mm = current;
+        }
         for (i, label) in ["Left Margin", "Right Margin", "Top Margin", "Bottom Margin", "Header Margin", "Footer Margin"].into_iter().enumerate() {
             let vertical = i < 2;
             let from_end = i % 2 == 1;
@@ -443,15 +552,20 @@ impl Options {
             let grip =
                 ui.interact(Rect::from_center_size(handle, vec2(24., 24.)).intersect(rect), id.with("grip"), Sense::drag()).on_hover_cursor(cursor);
             let active = response.dragged() || grip.dragged();
-            let color = if active || response.hovered() || grip.hovered() { t.accent } else { t.text };
-            ui.painter().line_segment([a, b], Stroke::new(1., color));
-            ui.painter().circle_filled(handle, 4., color);
+            let color = if active || response.hovered() || grip.hovered() { t.accent } else { t.page_break };
+            if active {
+                ui.painter().line_segment([a, b], Stroke::new(1.5, color));
+            } else {
+                ui.painter().extend(egui::Shape::dashed_line(&[a, b], Stroke::new(1., color), 5., 4.));
+            }
+            ui.painter().circle(handle, 4.5, t.grid_bg, Stroke::new(2., t.accent_dark));
             let name = crate::i18n::current(ui.ctx()).tr(label);
             response.on_hover_text(format!("{name}  {:.1}", mm[i]));
             grip.on_hover_text(format!("{name}  {:.1}", mm[i]));
             if active && let Some(pos) = ui.input(|input| input.pointer.interact_pos()) {
                 let coord = if vertical { pos.x } else { pos.y };
                 let raw = if from_end { span.max - coord } else { coord - span.min };
+                self.dragging = true;
                 adjust(&mut mm, self.heights, i, raw / px, span.span() / px);
                 self.margins = Some(mm);
                 self.custom = true;

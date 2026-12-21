@@ -235,6 +235,7 @@ impl UiState {
 /// user what an opened file carried that GridCraft handled differently (e.g. preserved macros).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Notice {
+    pub details: std::sync::Arc<[String]>,
     pub text: String,
     pub kind: NoticeKind,
     /// Optional button: `(label, dialog name)` — opens that dialog when clicked.

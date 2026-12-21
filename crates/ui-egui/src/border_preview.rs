@@ -144,41 +144,64 @@ fn preset_diagonal_points(rect: Rect, preset: &str) -> Option<[egui::Pos2; 2]> {
     }
 }
 
-/// Preview only reads the dialog draft. A white worksheet surface keeps automatic
-/// and explicit border colors faithful in both light and dark application themes.
-pub(crate) fn sample(ui: &mut Ui, borders: &Borders, theme: &Theme) {
-    ui.add_space(8.0);
-    ui.label("Preview");
-    let (area, response) = ui.allocate_exact_size(vec2(248.0, 104.0), Sense::hover());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, "Border preview"));
+pub(crate) fn segments(rect: Rect) -> [[egui::Pos2; 2]; 6] {
+    let (a, b, c, d) = (rect.left_top(), rect.right_top(), rect.left_bottom(), rect.right_bottom());
+    [[a, b], [c, d], [a, c], [b, d], [a, d], [c, b]]
+}
+
+fn hit(rect: Rect, pos: egui::Pos2) -> Option<usize> {
+    segments(rect)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, [a, b])| {
+            let dir = b - a;
+            let near = a + dir * ((pos - a).dot(dir) / dir.length_sq().max(1.)).clamp(0., 1.);
+            let distance = near.distance(pos);
+            (distance <= 12.).then_some((i, distance))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|p| p.0)
+}
+
+/// The six adjacent buttons expose the same edits to keyboard users.
+pub(crate) fn sample(ui: &mut Ui, borders: &Borders, theme: &Theme, lang: crate::i18n::Language) -> Option<usize> {
+    let (area, response) = ui.allocate_exact_size(vec2(ui.available_width(), 180.), Sense::click().difference(Sense::focusable_noninteractive()));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, lang.tr("Border preview")));
     let t = Tokens::get(ui.ctx());
-    ui.painter().rect_filled(area, 4.0, t.grid_bg);
-    ui.painter().rect_stroke(area, 4.0, Stroke::new(1.0, t.input_border), StrokeKind::Inside);
-    let rect = area.shrink2(vec2(30.0, 20.0));
-    let edges = [
-        (borders.top, [rect.left_top(), rect.right_top()]),
-        (borders.bottom, [rect.left_bottom(), rect.right_bottom()]),
-        (borders.left, [rect.left_top(), rect.left_bottom()]),
-        (borders.right, [rect.right_top(), rect.right_bottom()]),
-        (borders.diag_down, [rect.left_top(), rect.right_bottom()]),
-        (borders.diag_up, [rect.left_bottom(), rect.right_top()]),
-    ];
-    for (line, points) in edges.iter().take(4) {
-        if line.is_none() {
-            ui.painter().extend(egui::Shape::dotted_line(points, Color32::from_gray(190), 4.0, 0.5));
+    ui.painter().rect_filled(area, 5., t.grid_bg);
+    ui.painter().rect_stroke(area, 5., Stroke::new(1., t.input_border), StrokeKind::Inside);
+    let rect = area.shrink2(vec2(30., 28.));
+    let pointer = response.hover_pos().and_then(|p| hit(rect, p));
+    let lines = [borders.top, borders.bottom, borders.left, borders.right, borders.diag_down, borders.diag_up];
+    for (i, (points, line)) in segments(rect).into_iter().zip(lines).enumerate() {
+        if pointer == Some(i) {
+            ui.painter().line_segment(points, Stroke::new(6., t.accent.gamma_multiply(0.45)));
         }
-    }
-    for (line, points) in edges {
         if !line.is_none() {
-            let color = line.color.resolve(theme).map(theme::color32).unwrap_or(Color32::BLACK);
+            let color = line.color.resolve(theme).map(theme::color32).unwrap_or(t.cell_text);
             paint_border(ui.painter(), points, line.style, color);
+        } else if i < 4 || pointer == Some(i) {
+            ui.painter().extend(egui::Shape::dotted_line(&points, t.page_break, 4., 0.75));
         }
     }
+    if pointer.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if response.clicked() { response.interact_pointer_pos().and_then(|p| hit(rect, p)) } else { None }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagram_hits_each_side_and_diagonal_without_filling_empty_space() {
+        let r = Rect::from_min_size(pos2(20., 30.), vec2(200., 100.));
+        for (i, [a, b]) in segments(r).into_iter().enumerate() {
+            assert_eq!(hit(r, a + (b - a) * 0.32), Some(i));
+        }
+        assert_eq!(hit(r, r.center() + vec2(0., 28.)), None);
+    }
 
     /// Each preset is built from the same pieces as the others: composite presets are the union
     /// of the single-edge ones, and the thick and double variants differ only in one style.

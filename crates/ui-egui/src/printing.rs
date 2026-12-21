@@ -5,7 +5,16 @@ pub use craft_print::ui::{Destination, Discover, Duplex, Feedback, Printer, Sett
 /// Draws the shared print controls and the feedback of the last discovery or job.
 ///
 /// Keep long printer names and translated labels inside the settings column.
-pub fn show(state: &mut State, ui: &mut egui::Ui, discover: &Discover, translate: impl Fn(&str) -> String) {
+pub fn show(
+    state: &mut State,
+    ui: &mut egui::Ui,
+    discover: &Discover,
+    preferences: Option<fn(&str) -> std::io::Result<()>>,
+    translate: impl Fn(&str) -> String,
+) -> std::io::Result<()> {
+    use crate::icons::{Icon, button_icon};
+    let mut result = Ok(());
+    let t = crate::theme::Tokens::get(ui.ctx());
     if state.printers.is_empty() && state.message.is_none() && !state.discovering() {
         state.refresh(discover);
     }
@@ -14,12 +23,7 @@ pub fn show(state: &mut State, ui: &mut egui::Ui, discover: &Discover, translate
     let current = state.printers.iter().position(|p| p.name == printer_name(&state.settings));
     let selected = current.and_then(|i| names.get(i)).cloned().unwrap_or_else(|| translate("Printer"));
     ui.add_enabled_ui(!state.busy(), |ui| {
-        ui.horizontal(|ui| {
-            ui.strong(translate("Printer"));
-            if ui.add_enabled(!state.discovering(), egui::Button::new(translate("Refresh"))).clicked() {
-                state.refresh(discover);
-            }
-        });
+        ui.strong(translate("Printer"));
         let width = ui.available_width();
         egui::ComboBox::from_id_salt("printer_queue")
             .width(width)
@@ -36,6 +40,21 @@ pub fn show(state: &mut State, ui: &mut egui::Ui, discover: &Discover, translate
             .response
             .on_hover_text(selected)
             .accessible_name(translate("Printer"));
+        ui.horizontal_wrapped(|ui| {
+            if let Some(open) = preferences {
+                let name = printer_name(&state.settings);
+                let enabled = !state.discovering() && state.printers.iter().any(|p| p.name == name);
+                let settings = egui::Button::new((button_icon(Icon::Settings, 16.), translate("Printer settings…")))
+                    .fill(t.accent_soft)
+                    .min_size(egui::vec2(0., 27.));
+                if ui.add_enabled(enabled, settings).on_hover_text(translate("Opens Windows printing preferences for this printer.")).clicked() {
+                    result = open(name);
+                }
+            }
+            if ui.add_enabled(!state.discovering(), egui::Button::new((button_icon(Icon::Redo, 15.), translate("Refresh"))).frame(false)).clicked() {
+                state.refresh(discover);
+            }
+        });
         let note = state.printers.iter().find(|p| p.name == printer_name(&state.settings)).and_then(|p| p.own_dialog.as_ref());
         ui.add_enabled_ui(note.is_none(), |ui| {
             let settings = &mut state.settings;
@@ -74,6 +93,7 @@ pub fn show(state: &mut State, ui: &mut egui::Ui, discover: &Discover, translate
     if let Some(message) = &state.message {
         ui.label(feedback(message, crate::i18n::current(ui.ctx()), translate));
     }
+    result
 }
 
 /// The printer queue the settings name; empty for none.

@@ -171,7 +171,9 @@ fn border_preview_uses_the_colored_draft_until_ok_and_cancel_discards_it() {
         let [r, g, b] = line.color.resolve(&Default::default()).unwrap();
         assert_eq!(preview_lines(&h, Color32::from_rgb(r, g, b)), 1);
     }
-    h.get_by_label("Top double").click();
+    h.get_by_label("double").click();
+    h.run_steps(2);
+    h.get_by_label("Top").click();
     h.run_steps(6);
     assert_eq!(borders(&h, "A1"), original);
     assert_eq!(preview_lines(&h, Color32::from_rgb(0xab, 0x19, 0x2d)), 2);
@@ -181,7 +183,9 @@ fn border_preview_uses_the_colored_draft_until_ok_and_cancel_discards_it() {
     assert_eq!(borders(&h, "A1"), original);
     h.state_mut().open_dialog("formatCells", json!({"tab": "Border"}));
     h.run_steps(6);
-    h.get_by_label("Top double").click();
+    h.get_by_label("double").click();
+    h.run_steps(2);
+    h.get_by_label("Top").click();
     h.run_steps(6);
     h.get_by_label("   OK   ").click();
     h.run_steps(6);

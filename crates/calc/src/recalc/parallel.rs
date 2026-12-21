@@ -109,8 +109,23 @@ fn family(job: &Job<'_>) -> Option<(BinOp, Input, Input)> {
     Some((*op, Input::of(a, job.key.1.row)?, Input::of(b, job.key.1.row)?))
 }
 
+const MIN_RUN: usize = 32;
+
+// Input is row-major. Only reorder the private jobs, never the dirty queue.
+// Stable grouping keeps rows ascending, including after a dependency barrier.
+fn group_columns(jobs: &mut [Job<'_>]) {
+    for sheet in jobs.chunk_by_mut(|a, b| a.key.0 == b.key.0) {
+        if sheet.len() < MIN_RUN || sheet.is_sorted_by_key(|job| job.key.1.col) {
+            continue;
+        }
+        let first = sheet[0].key.1.row;
+        if sheet.last().is_some_and(|job| job.key.1.row >= first + MIN_RUN as u32 - 1) {
+            sheet.sort_by_key(|job| job.key.1.col);
+        }
+    }
+}
+
 fn evaluate_chunk(reader: &mut Reader<'_>, mut jobs: &mut [Job<'_>]) {
-    const MIN_RUN: usize = 32;
     const MAX_RUN: usize = 4096;
     let mut left = Vec::new();
     let mut right = Vec::new();
@@ -217,6 +232,9 @@ pub(super) fn precalculate(wb: &Workbook, dirty: &[Key], exprs: &Expressions, re
                 jobs.push(Job { key, expr, result: None });
             }
         }
+        if jobs.len() >= MIN_LEVEL {
+            group_columns(&mut jobs);
+        }
         for _ in 0..MAX_LEVELS {
             let before = jobs.len();
             if before < MIN_LEVEL || !level(wb, exprs, results, &mut jobs, threads) {
@@ -244,6 +262,32 @@ mod tests {
     use super::{CellRef, Expressions, HashMap, Job, Value, Workbook, arithmetic, level};
     use gridcraft_model::Cell;
     use std::sync::Arc;
+
+    #[test]
+    fn interleaved_columns_form_dense_runs_without_crossing_sheets() -> Result<(), String> {
+        let expr = gridcraft_formula::parse("1+2").map_err(|e| e.to_string())?;
+        let mut jobs = Vec::new();
+        for sheet in 0..2 {
+            for row in 0..1024 {
+                for col in 0..4 {
+                    jobs.push(Job { key: (sheet, CellRef::new(row, col)), expr: &expr, result: None });
+                }
+            }
+        }
+        let pairs = |jobs: &[Job<'_>]| {
+            jobs.windows(2)
+                .filter(|pair| {
+                    let (a, b) = (pair[0].key, pair[1].key);
+                    a.0 == b.0 && a.1.col == b.1.col && a.1.row + 1 == b.1.row
+                })
+                .count()
+        };
+        assert_eq!(pairs(&jobs), 0);
+        super::group_columns(&mut jobs);
+        assert_eq!(pairs(&jobs), 8 * 1023);
+        assert!(jobs.is_sorted_by_key(|j| (j.key.0, j.key.1.col, j.key.1.row)));
+        Ok(())
+    }
 
     #[test]
     fn copied_arithmetic_keeps_scalar_rounding_and_defers_zero_divisors() -> Result<(), String> {

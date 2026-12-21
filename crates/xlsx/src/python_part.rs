@@ -57,6 +57,16 @@ pub struct ScriptsIn {
 }
 
 impl ScriptsIn {
+    /// Row decoding can only change these counters. A rejected sheet must not
+    /// consume the script budget of later sheets.
+    pub(crate) fn checkpoint(&self) -> (usize, usize) {
+        (self.budget, self.missing)
+    }
+
+    pub(crate) fn restore(&mut self, checkpoint: (usize, usize)) {
+        (self.budget, self.missing) = checkpoint;
+    }
+
     /// The warning for the Python cells that kept only their value, if any.
     pub fn warning(&self) -> Option<String> {
         (self.missing > 0).then(|| {

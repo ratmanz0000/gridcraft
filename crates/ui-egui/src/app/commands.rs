@@ -150,7 +150,7 @@ impl SheetApp {
                     n.text = format!("{} {scan}", n.text);
                     n.kind = NoticeKind::Warning;
                 }
-                None => self.notice = Some(Notice { text: scan.into(), kind: NoticeKind::Warning, action: None }),
+                None => self.notice = Some(Notice { details: Default::default(), text: scan.into(), kind: NoticeKind::Warning, action: None }),
             }
         }
         // Formatting that is kept but not drawn would otherwise look like it did nothing.
@@ -165,7 +165,7 @@ impl SheetApp {
                     n.text = format!("{} {text}", n.text);
                     n.kind = NoticeKind::Warning;
                 }
-                None => self.notice = Some(Notice { text, kind: NoticeKind::Warning, action: None }),
+                None => self.notice = Some(Notice { details: Default::default(), text, kind: NoticeKind::Warning, action: None }),
             }
         }
         r

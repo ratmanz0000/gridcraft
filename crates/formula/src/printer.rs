@@ -286,6 +286,18 @@ impl Dialect for R1C1 {
 
 /// Prints an expression in A1 notation.
 pub fn print(e: &Expr) -> String {
+    // XLSB exposes direct external cell links as [ordinal]Sheet!A1.
+    // Keep that model spelling when the sheet is an unambiguous identifier.
+    // In compound expressions the normal printer quotes the qualifier.
+    if let Expr::Ref(Reference { sheet: SheetSel::Named(name), kind: RefKind::Cell(at) }) = e
+        && crate::is_external_workbook_qualifier(name)
+        && let Some((_, sheet)) = name.split_once(']')
+        && !needs_quotes(sheet)
+    {
+        let mut text = format!("{name}!");
+        push_anchor_a1(&mut text, at);
+        return text;
+    }
     print_with(e, &A1)
 }
 
