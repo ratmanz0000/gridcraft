@@ -96,7 +96,7 @@ pub fn version_for(channel: Channel, configured: Option<&'static str>) -> &'stat
 }
 
 pub fn version() -> &'static str {
-    if extreme() { concat!(env!("CARGO_PKG_VERSION"), "-extreme.1") } else { version_for(current(), VERSION.get().copied()) }
+    if extreme() { concat!(env!("CARGO_PKG_VERSION"), "-extreme.2") } else { version_for(current(), VERSION.get().copied()) }
 }
 
 /// The commit a nightly was built from, read back from its version (`…g<sha12>`), if any.

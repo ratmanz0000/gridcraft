@@ -1,4 +1,4 @@
-# GridCraft Extreme 0.20.0-extreme.1
+# GridCraft Extreme 0.20.0-extreme.2
 
 This independent fork is based on [GridCraft 894b418b](https://github.com/storytold/gridcraft/commit/894b418bf24f4366c83e35a964567c876cfe6df1). The links below credit the upstream proposals and their authors. The implementation combines local work with adaptations and does not track those branches verbatim.
 
