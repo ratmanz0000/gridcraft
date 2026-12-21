@@ -206,6 +206,7 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
     let mut open = true;
     let mut win_open = true;
     let mut confirm = false;
+    let mut print_preview = false;
     let width = match d.name.as_str() {
         "formatCells" => (ctx.content_rect().width() - 48.).clamp(260., 580.),
         "about" => 820.0,
@@ -470,6 +471,14 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
                         open = false;
                     }
                 }
+                "printTitles" => {
+                    form_fields(app,ui,&mut d);
+                    if ui.button(app.ui.language.tr("Print Preview")).clicked() {
+                        print_preview=true;
+                        confirm=true;
+                    }
+                    ok_cancel_with_button_priority(ui,&mut confirm,&mut open);
+                }
                 _ => form(app, ui, &mut d, &mut confirm, &mut open),
             }
         });
@@ -528,7 +537,9 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
         match d.validate_page_setup_target(app).and_then(|()| if cmd == "file.open" { app.open_interactive(params) } else { app.run(cmd, params) }) {
             Ok(r) => {
                 open = false;
-                if d.name == "solver" {
+                if print_preview {
+                    app.open_backstage(crate::backstage::Page::Print);
+                } else if d.name == "solver" {
                     app.open_dialog("solverResults", r);
                 } else if d.name == "openPassword" {
                     let path = d.values.get("path").and_then(Json::as_str).map(str::to_string);
@@ -840,16 +851,29 @@ pub(super) fn form_fields(app: &SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
                 Field::Number { key, label } => {
                     ui.horizontal(|ui| {
                         let label = ui.label(lang.tr(label));
-                        let mut n = d.values.get(key).and_then(Json::as_f64).unwrap_or(0.0);
+                        // Keep dialog automation and the print model in inches. Convert only
+                        // edited values back, preserving the original precision on untouched fields.
+                        let mm = d.name == "pageSetup" && matches!(key, "left" | "right" | "top" | "bottom" | "header" | "footer");
+                        let scale = if mm { 25.4 } else { 1.0 };
+                        let mut n = d.values.get(key).and_then(Json::as_f64).unwrap_or(0.0) * scale;
                         // Typed values count straight away: otherwise Enter or OK in the same frame
                         // confirms the old value, because a number field only commits when it loses focus.
-                        let r = ui.add(egui::DragValue::new(&mut n).speed(0.5).update_while_editing(true)).labelled_by(label.id);
+                        let input = egui::DragValue::new(&mut n).speed(0.5).update_while_editing(true);
+                        let input = if mm {
+                            input
+                                .speed(0.1)
+                                .max_decimals(3)
+                                .custom_parser(|s| s.trim().replace(',', ".").parse::<f64>().ok().filter(|v| v.is_finite()))
+                        } else {
+                            input
+                        };
+                        let r = ui.add(input).labelled_by(label.id);
                         // Later Page Setup margins must not replace the first margin's initial focus request.
                         if d.name != "pageSetup" || key == "left" {
                             take_first_focus(d, &r);
                         }
                         if r.changed() {
-                            d.values.insert(key.into(), json!(n));
+                            d.values.insert(key.into(), json!(n / scale));
                         }
                     });
                 }

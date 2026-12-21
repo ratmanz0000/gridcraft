@@ -34,6 +34,7 @@ mod graph;
 mod parallel;
 mod pass_host;
 mod saved_formulas;
+mod sheet_insert;
 mod templates;
 
 #[cfg(test)]
@@ -77,6 +78,7 @@ pub struct Calc {
     /// [`Calc::resolve_again`] build the graph again first when the workbook's setting differs.
     iterative: bool,
     saved_formulas: HashMap<Key, SavedFormula>,
+    stable_sheet_count: Option<usize>,
 }
 
 /// Who gets the cells when two arrays want the same ones. Excel (measured by a reviewer on
@@ -192,6 +194,7 @@ impl Default for Calc {
             compact_open: false,
             iterative: false,
             saved_formulas: HashMap::default(),
+            stable_sheet_count: None,
         }
     }
 }
@@ -305,6 +308,7 @@ impl Calc {
     fn rebuild_collecting(&mut self, wb: &Workbook, mut record: impl FnMut(Key)) {
         self.saved_formulas.retain(|&key, saved| saved.same_formula(wb, key));
         self.graph = Graph::default();
+        self.stable_sheet_count = Some(wb.sheets.len());
         self.graph.compact = self.compact_open;
         self.iterative = wb.calc.iterative;
         let mut circ = Vec::new();
@@ -394,7 +398,17 @@ impl Calc {
         if !self.visibility_readers.is_empty() {
             self.visibility_readers.remove(&k);
         }
-        let (areas, dynamic, visibility) = formula.and_then(|f| f.with_expr(|e| precedents_for_graph(wb, k.0, e, names)))?;
+        let formula = formula?;
+        let resolved = formula.with_expr(|e| {
+            if self.stable_sheet_count.is_some() && !sheet_insert::stable(wb, e) {
+                self.stable_sheet_count = None;
+            }
+            precedents_for_graph(wb, k.0, e, names)
+        });
+        if resolved.is_none() {
+            self.stable_sheet_count = None;
+        }
+        let (areas, dynamic, visibility) = resolved?;
         if visibility {
             self.visibility_readers.insert(k);
         }
@@ -904,7 +918,7 @@ impl Calc {
             let now = self.now();
             let mut rng = self.rng;
             let tp = prof_now();
-            let (results, spills, cycles) = {
+            let (results, spills, cycles, style_requests) = {
                 let mut host = PassHost::new(wb, &exprs, &mut rng, now).with_python(python);
                 if !self.saved_formulas.is_empty() {
                     host.saved_formulas = Some(&self.saved_formulas);
@@ -922,7 +936,7 @@ impl Calc {
                         eprintln!("  iterative calculation: {} passes over {} formulas", passes, host.tainted.len());
                     }
                 }
-                (host.results, host.spills, host.cycles)
+                (host.results, host.spills, host.cycles, host.style_requests)
             };
             drop(exprs);
             self.rng = rng;
@@ -937,6 +951,15 @@ impl Calc {
                 self.circular.retain(|k| !evaluated.contains(k));
             }
             self.circular.extend(cycles);
+            // Apply only the final pass's cell-local STYLE effects. Never change protection.
+            for (key @ (sheet, at), index) in style_requests {
+                if matches!(results.get(&key), None | Some(Value::Error(_))) { continue; }
+                let Some((_, mut style)) = wb.cell_styles.get(index).cloned() else { continue };
+                let Some(sh) = wb.sheet(sheet) else { continue };
+                style.protection = wb.styles.get(sh.style_id(at)).protection;
+                let id = wb.styles.intern(style);
+                if let Some(sh) = wb.sheet_mut(sheet) { sh.set_style(at, id); }
+            }
             let mut spill_changes = self.write_back(wb, &dirty, results, &spills);
             // Formulas with references only known while evaluating (INDIRECT, OFFSET) may have read
             // a spill area before it was laid out: they are evaluated once more.

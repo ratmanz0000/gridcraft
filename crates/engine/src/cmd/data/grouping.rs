@@ -47,7 +47,7 @@ pub(super) fn group(s: &mut Session, p: &Json, on: bool) -> Result<Json> {
             let e = map.entry(i).or_default();
             e.outline = if on { (e.outline + 1).min(outline::MAX_LEVEL) } else { e.outline.saturating_sub(1) };
             if !on && e.outline == 0 {
-                e.hidden = false;
+                e.set_manual_hidden(false);
             }
         }
         // A summary line whose group is gone has nothing left to collapse.
@@ -117,7 +117,7 @@ pub(super) fn detail(s: &mut Session, p: &Json, hide: bool) -> Result<Json> {
 /// `width="0" hidden="1"`) gets the default size back, as Unhide does; otherwise + would mark the
 /// group expanded and leave it invisible (#1714).
 fn set_hidden(e: &mut LineInfo, hidden: bool) {
-    e.hidden = hidden;
+    e.set_manual_hidden(hidden);
     if !hidden && e.size == Some(0.0) {
         e.set_size(None);
     }

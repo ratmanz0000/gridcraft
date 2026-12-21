@@ -374,6 +374,7 @@ pub struct Ctx<'a> {
     pub wb: Workbook,
     pub changed: Vec<Key>,
     pub structural: bool,
+    blank_sheet_at: Option<usize>,
     /// Recalculate every formula without the other effects of `structural` (table headers are not
     /// resynchronized, array formulas are still checked): for edits that change only what a
     /// function reads, like sheet protection.
@@ -429,6 +430,7 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
         wb: (*d.wb).clone(),
         changed: Vec::new(),
         structural: false,
+        blank_sheet_at: None,
         recalc_all: false,
         filter_changed: false,
         sel: &mut sel,
@@ -440,7 +442,7 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
         entry: false,
     };
     let r = f(&mut ctx)?;
-    let Ctx { mut wb, mut changed, structural, recalc_all, filter_changed, mut fit_rows, protection_checked, edits, rebuild_deps, grown, .. } = ctx;
+    let Ctx { mut wb, mut changed, structural, blank_sheet_at, recalc_all, filter_changed, mut fit_rows, protection_checked, edits, rebuild_deps, grown, .. } = ctx;
     // Equations whose source changed (or that arrived without a layout, as from a paste) are
     // laid out here, so painting only ever reads the cache.
     wb.refresh_equations();
@@ -486,7 +488,50 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
     if track {
         d.open_edits.extend_from_slice(&changed);
     }
-    if structural || recalc_all || (filter_changed && (!changed.is_empty() || rebuild_deps)) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let defer = structural && d.defer_structure && wb.calc.mode != gridcraft_model::CalcMode::Manual
+        && !wb.calc.iterative && (wb.opening_recalc || d.calc.formula_count() >= 10_000);
+    #[cfg(target_arch = "wasm32")]
+    let defer = false;
+    #[cfg(target_arch = "wasm32")]
+    let _ = blank_sheet_at;
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut preserve = false;
+    if defer {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !blank_sheet_at.is_some_and(|at| d.calc.try_insert_blank_sheet(&d.wb, &mut wb, at)) {
+            if !d.wb.opening_recalc {
+                // Undo may have restored a fully calculated snapshot.
+                d.open_edits.clear();
+            }
+            // Indices after an insertion shift. Reuse values only when the
+            // snapshot is valid and the sheet order cannot affect any formula.
+            if let Some(at) = blank_sheet_at
+                && (!d.wb.opening_recalc || d.open_cache.ptr_eq(&std::sync::Arc::downgrade(&d.wb)))
+                && d.calc.blank_insert_keeps_values(&d.wb, &wb, at)
+            {
+                preserve = true;
+                for (sheet, _) in &mut d.open_edits {
+                    if *sheet >= at {
+                        *sheet += 1;
+                    }
+                }
+            } else {
+                d.open_edits.clear();
+            }
+            d.open_cache = std::sync::Weak::new();
+            // Releasing a large graph can itself block a frame for hundreds
+            // of milliseconds. Only retire a populated graph once: further
+            // edits see an empty graph until the worker publishes its result.
+            let obsolete = std::mem::take(&mut d.calc);
+            if obsolete.formula_count() >= 10_000 {
+                // If spawning fails the closure is dropped here, which is
+                // slower but still frees the graph without losing the edit.
+                let _ = std::thread::Builder::new().name("retire-sheet-graph".into()).spawn(move || drop(obsolete));
+            }
+            wb.opening_recalc = true;
+        }
+    } else if structural || recalc_all || (filter_changed && (!changed.is_empty() || rebuild_deps)) {
         d.calc.recalc_all(&mut wb);
     } else if filter_changed {
         d.calc.filter_changed(&mut wb);
@@ -527,7 +572,7 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
     }
     d.wb = std::sync::Arc::new(wb);
     #[cfg(not(target_arch = "wasm32"))]
-    if track {
+    if track || preserve {
         d.open_cache = std::sync::Arc::downgrade(&d.wb);
     }
     d.selection = sel;

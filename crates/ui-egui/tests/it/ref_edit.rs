@@ -153,6 +153,34 @@ fn collapsing_shrinks_the_dialog_and_a_dragged_range_fills_the_box() {
 }
 
 #[test]
+fn print_titles_picks_three_references_and_applies_before_preview() {
+    let mut h = harness(workbook());
+    h.state_mut().run("pageLayout.printTitles", json!({"dialog":true})).unwrap();
+    h.run_steps(4);
+    for (n, name, from, to, expected) in
+        [(0, "printArea", "A1", "D6", "$A$1:$D$6"), (1, "titleRows", "A1", "B2", "$1:$2"), (2, "titleCols", "A2", "B3", "$A:$B")]
+    {
+        click_button(&mut h, "Collapse dialog", n);
+        drag(&mut h, from, to);
+        assert_eq!(field(&h, name), expected);
+        click_button(&mut h, "Expand dialog", 0);
+    }
+    h.get_by_label("Print gridlines").click();
+    h.run_steps(3);
+    h.get_by_label("Print row and column headings").click();
+    h.run_steps(3);
+    h.get_by_label("Print Preview").click();
+    h.run_steps(4);
+    assert!(h.state().dialog.is_none());
+    assert!(h.state().backstage.is_some());
+    let print = &h.state().session.active().unwrap().wb.active().unwrap().print;
+    assert_eq!(print.print_area.unwrap().a1(), "A1:D6");
+    assert_eq!(print.title_rows, Some((0, 1)));
+    assert_eq!(print.title_cols, Some((0, 1)));
+    assert!(print.gridlines && print.headings);
+}
+
+#[test]
 fn enter_and_the_expand_button_restore_the_dialog_and_ok_runs_goal_seek() {
     let mut h = harness(workbook());
     open_goal_seek(&mut h);
@@ -189,9 +217,7 @@ fn a_range_on_another_sheet_carries_the_sheet_name_and_cancel_returns_home() {
     let mut h = harness(s);
     open_goal_seek(&mut h);
     click_button(&mut h, "Collapse dialog", 1);
-    // The sheet tabs' "Next sheet" arrow, below the grid at the left.
-    let grid = h.state().grid.rect.unwrap();
-    click_at(&mut h, egui::pos2(grid.left() + 44.0, grid.bottom() + 16.0));
+    next_sheet(&mut h);
     assert_eq!(selection(&h).0, 1, "the next sheet is active while picking");
     drag(&mut h, "A2", "A4");
     assert_eq!(field(&h, "changing"), "'Rates Table'!$A$2:$A$4");
@@ -214,15 +240,13 @@ fn switching_sheets_while_picking_keeps_a_typed_reference() {
     key(&mut h, Key::A, Modifiers::COMMAND);
     type_text(&mut h, "B2");
     assert_eq!(field(&h, "changing"), "B2");
-    // The sheet tabs' "Next sheet" and "Previous sheet" arrows, below the grid at the left.
-    let grid = h.state().grid.rect.unwrap();
-    click_at(&mut h, egui::pos2(grid.left() + 44.0, grid.bottom() + 16.0));
+    next_sheet(&mut h);
     assert_eq!(selection(&h).0, 1, "the next sheet is active while picking");
     assert_eq!(field(&h, "changing"), "B2", "changing sheets alone is not a pick");
-    click_at(&mut h, egui::pos2(grid.left() + 20.0, grid.bottom() + 16.0));
+    click_button(&mut h, "Previous sheet", 0);
     assert_eq!(selection(&h).0, 0, "back on the dialog's own sheet");
     assert_eq!(field(&h, "changing"), "B2", "coming back is not a pick either");
-    click_at(&mut h, egui::pos2(grid.left() + 44.0, grid.bottom() + 16.0));
+    next_sheet(&mut h);
     drag(&mut h, "A2", "A4");
     assert_eq!(field(&h, "changing"), "'Rates Table'!$A$2:$A$4", "a selection on the other sheet still is");
 }
@@ -543,6 +567,9 @@ fn a_second_ok_after_a_failed_one_runs_on_the_dialogs_sheet() {
 #[test]
 fn solver_model_range_is_a_reference_box_until_its_area_is_hidden() {
     let mut h = harness(workbook());
+    // Keep H1:H3 clear of the centred Solver window and its collapsed title bar.
+    h.set_size(egui::vec2(1800.0, 900.0));
+    h.run_steps(3);
     h.state_mut().open_dialog("solver", json!({}));
     h.run_steps(4);
     h.get_by_label("Load/Save").click();
@@ -758,10 +785,8 @@ fn quoted_sheet() -> Session {
     s
 }
 
-/// Clicks the sheet tabs' "Next sheet" arrow, below the grid at the left.
 fn next_sheet(h: &mut H) {
-    let grid = h.state().grid.rect.unwrap();
-    click_at(h, egui::pos2(grid.left() + 44.0, grid.bottom() + 16.0));
+    click_button(h, "Next sheet", 0);
 }
 
 #[test]
@@ -1600,7 +1625,7 @@ fn solver_save_model_after_a_cross_sheet_pick_writes_the_dialogs_sheet() {
     h.state_mut().dialog.as_mut().unwrap().values.insert("modelRange".into(), json!("H1"));
     h.run_steps(2);
     pick_on_rates(&mut h, "C3");
-    h.get_by_label("Save").click();
+    h.get_all_by_label("Save").find(|n| n.rect().center().y > h.state().grid.rect.unwrap().top()).unwrap().click();
     h.run_steps(3);
     let h1 = |h: &H, sheet: usize| h.state().session.active().unwrap().wb.sheets[sheet].value(CellRef::parse("H1").unwrap());
     assert!(!h1(&h, 0).is_empty(), "the model is written on the dialog's sheet");
@@ -1608,7 +1633,7 @@ fn solver_save_model_after_a_cross_sheet_pick_writes_the_dialogs_sheet() {
     assert_eq!(selection(&h).0, 0, "back on the dialog's sheet");
     // Saving where the model already is asks first; Replace, after another cross-sheet pick,
     // writes the dialog's sheet too.
-    h.get_by_label("Save").click();
+    h.get_all_by_label("Save").find(|n| n.rect().center().y > h.state().grid.rect.unwrap().top()).unwrap().click();
     h.run_steps(3);
     assert!(h.query_by_label("Replace").is_some(), "the range holds the model: asked before replacing");
     pick_on_rates(&mut h, "C4");

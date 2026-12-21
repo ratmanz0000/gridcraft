@@ -101,7 +101,7 @@ fn page_order_is_translated_where_page_setup_is() {
     }
     // Every catalog with the dialog's margin labels has the page order too.
     for language in Language::ALL {
-        if language.tr("Left margin (in):") == "Left margin (in):" {
+        if language.tr("Left margin (mm):") == "Left margin (mm):" {
             continue;
         }
         for label in ["Page order", "Down, then over", "Over, then down"] {

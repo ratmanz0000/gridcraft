@@ -1381,6 +1381,7 @@ pub(super) fn is_special(n: &str) -> bool {
             | "ISREF"
             | "ISFORMULA"
             | "FORMULATEXT"
+            | "FORMULA" | "ERRORTYPE" | "CURRENT" | "STYLE" | "DDE"
             | "SHEET"
             | "SHEETS"
             | "OFFSET"
@@ -1420,6 +1421,10 @@ pub const SPECIAL_FUNCTIONS: &[&str] = &[
     "ISREF",
     "ISFORMULA",
     "FORMULATEXT",
+    "FORMULA",
+    "ERRORTYPE",
+    "CURRENT",
+    "STYLE",
     "SHEET",
     "SHEETS",
     "OFFSET",

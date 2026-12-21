@@ -74,7 +74,7 @@ pub(super) fn row_height(s: &mut Session, p: &Json) -> Result<Json> {
             for r in a..=b.min(a.saturating_add(1_048_575)) {
                 let e = sh.rows.entry(r).or_default();
                 e.size = Some(h as f32);
-                e.hidden = h == 0.0;
+                e.set_manual_hidden(h == 0.0);
                 e.custom = true;
             }
         }
@@ -279,7 +279,7 @@ pub(super) fn autofit_rows(s: &mut Session, p: &Json) -> Result<Json> {
                 for r in a..=b {
                     if let Some(e) = sh.rows.get_mut(&r) {
                         e.custom = false;
-                        e.hidden = false;
+                        e.set_manual_hidden(false);
                     }
                 }
             }
@@ -312,9 +312,13 @@ pub(super) fn hide(s: &mut Session, p: &Json, rows: bool, on: bool) -> Result<Js
             for i in a..=b.min(a.saturating_add(1_048_575)) {
                 let map = if rows { &mut sh.rows } else { &mut sh.cols };
                 if on {
-                    map.entry(i).or_default().hidden = true;
+                    if rows {
+                        map.entry(i).or_default().set_manual_hidden(true);
+                    } else {
+                        map.entry(i).or_default().hidden = true;
+                    }
                 } else if let Some(e) = map.get_mut(&i) {
-                    e.hidden = false;
+                    e.set_manual_hidden(false);
                     if e.size == Some(0.0) {
                         e.set_size(None);
                     }

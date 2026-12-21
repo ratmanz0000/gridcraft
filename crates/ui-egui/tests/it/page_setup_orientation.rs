@@ -83,6 +83,14 @@ fn page_setup_orientation_keeps_saved_value_on_unchanged_ok_and_cancel() {
 
     h.get_by_label("Print Titles").click();
     h.run_steps(3);
+    assert_eq!(h.state().dialog.as_ref().unwrap().name(), "printTitles");
+    h.get_by_role_and_label(Role::Button, " Cancel ").click();
+    h.run_steps(3);
+    assert_eq!(print_settings(&h), &before);
+    h.get_by_label("Margins").click();
+    h.run_steps(3);
+    h.get_by_label("Custom Margins…").click();
+    h.run_steps(3);
     assert_eq!(h.get_by_role_and_label(Role::RadioButton, "Landscape").accesskit_node().toggled(), Some(Toggled::True));
     h.get_by_role_and_label(Role::Button, "   OK   ").click();
     h.run_steps(3);
@@ -90,7 +98,9 @@ fn page_setup_orientation_keeps_saved_value_on_unchanged_ok_and_cancel() {
     assert_eq!(print_settings(&h), &before, "OK keeps the sheet's saved orientation");
 
     for cancel_by_escape in [false, true] {
-        h.get_by_label("Print Titles").click();
+        h.get_by_label("Margins").click();
+        h.run_steps(3);
+        h.get_by_label("Custom Margins…").click();
         h.run_steps(3);
         h.get_by_role_and_label(Role::RadioButton, "Portrait").click();
         h.run_steps(2);

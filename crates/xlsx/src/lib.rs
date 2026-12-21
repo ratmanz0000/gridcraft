@@ -92,8 +92,10 @@ pub enum IoError {
 /// What a lenient read skipped or repaired.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReadReport {
-    /// The producer explicitly invalidated saved formula results.
+    /// The producer requested calculation or the array cache is unsafe.
     pub needs_calculation: bool,
+    /// Inconsistent array records must never be presented as a cached preview.
+    pub suspect_array_cache: bool,
     pub warnings: Vec<String>,
     /// A CSV read: how many records the text has and the most fields one of them has, blank ones
     /// included, which a paste covers. The sheet's used range holds only the non-empty cells.

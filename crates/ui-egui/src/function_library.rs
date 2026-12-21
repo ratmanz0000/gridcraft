@@ -155,15 +155,23 @@ pub fn more_menu(app: &mut SheetApp, ui: &mut Ui) {
 /// the Insert Function dialog.
 pub fn auto_sum_menu(app: &mut SheetApp, ui: &mut Ui) {
     for (label, f) in [("Sum", "SUM"), ("Average", "AVERAGE"), ("Count Numbers", "COUNT"), ("Max", "MAX"), ("Min", "MIN")] {
+        use crate::icons::Icon;
+        let icon = match f {
+            "SUM" => Icon::Sum,
+            "AVERAGE" => Icon::Calc,
+            "COUNT" => Icon::Gridlines,
+            "MAX" => Icon::ChevronUp,
+            _ => Icon::Chevron,
+        };
         let label = app.ui.language.tr(label);
-        if ui.add(egui::Button::new(label).frame(false).min_size(vec2(160.0, 22.0))).clicked() {
+        if ui.add(egui::Button::new((crate::icons::button_icon(icon, 16.), label)).frame(false).min_size(vec2(160.0, 22.0))).clicked() {
             app.run_or_alert("formulas.autoSum", json!({"function": f}));
             ui.close();
         }
     }
     ui.separator();
     let label = app.ui.language.tr("More Functions…");
-    if ui.add(egui::Button::new(label).frame(false).min_size(vec2(160.0, 22.0))).clicked() {
+    if ui.add(egui::Button::new((crate::icons::button_icon(crate::icons::Icon::Fx, 16.), label)).frame(false).min_size(vec2(160.0, 22.0))).clicked() {
         app.open_dialog("insertFunction", json!({"category": MOST_RECENTLY_USED}));
         ui.close();
     }

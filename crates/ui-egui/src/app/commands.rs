@@ -244,11 +244,13 @@ impl SheetApp {
         }
     }
 
-    /// Shows a command error: a toast for an unavailable command, else a message box.
+    /// Unavailable commands and an empty clipboard do not interrupt editing.
     pub(crate) fn alert(&mut self, e: String) {
         // Shown in the window the user ends up in, also after a command that switched windows.
         self.follow_active_window();
-        if e.contains("is not available right now") {
+        if e == "Nothing to paste." || e.ends_with(": the clipboard is empty") {
+            self.toast = Some((self.ui.language.tr("Nothing to paste.").to_string(), now_ms()));
+        } else if e.contains("is not available right now") {
             self.toast = Some((e, now_ms()));
         } else {
             self.message = Some(("GridCraft".into(), clean_error(&e)));

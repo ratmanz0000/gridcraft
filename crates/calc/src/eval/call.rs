@@ -34,7 +34,7 @@ pub fn call_gives(name: &str) -> CallGives {
         }
         "ROW" | "COLUMN" | "ROWS" | "COLUMNS" | "AREAS" | "ISREF" | "ISFORMULA" | "FORMULATEXT" | "SHEET" | "SHEETS" | "CELL" | "GETPIVOTDATA"
         | "SUBTOTAL" | "AGGREGATE" | "TEXT" | "ISOMITTED" | "MAP" | "REDUCE" | "SCAN" | "BYROW" | "BYCOL" | "MAKEARRAY" | "GROUPBY" | "PIVOTBY"
-        | "NOW" | "TODAY" | "RAND" | "RANDBETWEEN" | "RANDARRAY" => CallGives::Value,
+        | "NOW" | "TODAY" | "RAND" | "RANDBETWEEN" | "RANDARRAY" | "ERRORTYPE" | "FORMULA" | "CURRENT" | "STYLE" | "DDE" => CallGives::Value,
         _ if super::special::is_special(name) => CallGives::MayBeReference,
         _ if gridcraft_functions::lookup(name).is_some() => CallGives::Value,
         _ => CallGives::ByName,
@@ -56,6 +56,37 @@ impl<'h> Evaluator<'h> {
     pub(super) fn call(&mut self, name: &str, args: &[Expr]) -> Ev {
         match name {
             "IF" => self.if_call(args),
+            // Never initiate external application communication from a worksheet.
+            "DDE" => err(CellError::Blocked),
+            "CURRENT" => {
+                if !args.is_empty() { return err(CellError::Value); }
+                Ev::V(self.current_operand.clone().unwrap_or(Value::Number(0.0)))
+            }
+            "STYLE" => {
+                let [expression] = args else { return err(CellError::Blocked) };
+                let name = match self.value(expression).scalar().to_text() {
+                    Ok(name) => name,
+                    Err(error) => return err(error),
+                };
+                let wb = self.host.workbook();
+                if wb.sheet(self.sheet).is_none_or(|sh| sh.is_protected()) { return err(CellError::Blocked); }
+                let Some(index) = wb.cell_styles.iter().position(|(n, _)| n.eq_ignore_ascii_case(&name)) else { return err(CellError::NA) };
+                self.requested_style = Some(index);
+                Ev::V(Value::Number(0.0))
+            }
+            "ERRORTYPE" => {
+                let [arg] = args else { return err(CellError::Value) };
+                let code = match self.value(arg).scalar() {
+                    Value::Error(CellError::Num) => 503,
+                    Value::Error(CellError::Value) => 519,
+                    Value::Error(CellError::Circ) => 522,
+                    Value::Error(CellError::Ref) => 524,
+                    Value::Error(CellError::Name) => 525,
+                    Value::Error(CellError::Div0) => 532,
+                    _ => return err(CellError::NA),
+                };
+                Ev::V(Value::Number(f64::from(code)))
+            }
             "IFS" => {
                 if args.len() < 2 || !args.len().is_multiple_of(2) {
                     return err(CellError::Value);
@@ -97,7 +128,8 @@ impl<'h> Evaluator<'h> {
                 _ => err(CellError::Value),
             },
             "ISREF" => Ev::V(Value::Bool(matches!(args.first().map(|a| self.eval(a)), Some(Ev::R(_))))),
-            "ISFORMULA" | "FORMULATEXT" => {
+            "ISFORMULA" | "FORMULATEXT" | "FORMULA" => {
+                if name == "FORMULA" && args.len() != 1 { return err(CellError::Value); }
                 let Some(Ev::R(a)) = args.first().map(|a| self.eval(a)) else { return err(CellError::NA) };
                 let Some(a) = a.first() else { return err(CellError::NA) };
                 let wb = self.host.workbook();

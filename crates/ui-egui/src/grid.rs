@@ -350,6 +350,8 @@ pub struct GridState {
     /// The conditional formatting statistics (minimum, maximum, percentiles, duplicates) of the
     /// active sheet's rules, kept the same way: they are read from that sheet's cells alone.
     pub(crate) cf: Option<(std::sync::Weak<Sheet>, CfCache)>,
+    pub(crate) recent_lines: Vec<(std::sync::Weak<Sheet>, geo::SheetLines)>,
+    pub(crate) recent_cf: Vec<(std::sync::Weak<Sheet>, CfCache)>,
     pub drag: Drag,
     /// A header-boundary resize drag: the workbook as it was when the drag began. The drag's own
     /// undo entries are the ones from the first entry that snapshots it; earlier edits with the
@@ -374,6 +376,7 @@ pub struct GridState {
     /// Pending popup edits travel with this window and are dropped when its menu or window closes.
     pub filter_checks: Option<Vec<gridcraft_engine::cmd::data::FilterChoice>>,
     pub(crate) filter_list: menus::FilterList,
+    pub(crate) filter_cache: menus::FilterCache,
     pub filter_search: String,
     pub filter_add: bool,
     pub filter_buttons: Vec<egui::Id>,

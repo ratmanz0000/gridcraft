@@ -154,6 +154,8 @@ pub struct Backstage {
     preview_page: usize,
     print_options: print::Options,
     preview_view: craft_ui::patterns::form_dialogs::PreviewView,
+    preview_paper: Option<(u64, usize, f32, f32)>,
+    preview_scroll: Option<(egui::Vec2, egui::Vec2, f32)>,
     /// Print: the preview for (document, revision, scope, the selection when it is the scope, fit to page).
     preview: Option<(PreviewKey, Json)>,
     /// Save As: the chosen file type (an extension from [`SAVE_TYPES`]).
@@ -186,6 +188,8 @@ impl Backstage {
             preview_page: 0,
             print_options: print::Options::default(),
             preview_view: craft_ui::patterns::form_dialogs::PreviewView::fitting().zoom_range(0.1..=5.0),
+            preview_paper: None,
+            preview_scroll: None,
             preview: None,
             save_format: "xlsx",
             save_as_explicit: true,
@@ -268,6 +272,16 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
             });
         });
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.ribbon)).show(ui, |ui| {
+        if bs.page == Page::Print {
+            // Settings and paper have separate scroll areas. A surrounding
+            // vertical scroller would let the paper dictate its own viewport.
+            egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
+                ui.label(RichText::new(lang.tr(bs.page.label())).font(theme::ui_font(23.0)).color(t.text));
+                ui.add_space(6.0);
+                print(app, ui, &mut bs, &mut out);
+            });
+            return;
+        }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::NONE.inner_margin(egui::Margin { left: 44, right: 32, top: 26, bottom: 32 }).show(ui, |ui| {
                 ui.set_max_width(CONTENT_W);

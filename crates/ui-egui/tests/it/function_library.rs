@@ -12,6 +12,28 @@ use serde_json::json;
 
 type Harness = egui_kittest::Harness<'static, SheetApp>;
 
+#[test]
+fn russian_help_covers_the_function_catalog() {
+    let language = gridcraft_ui_egui::i18n::Language::Ru;
+    for (function, param) in gridcraft_engine::functions::params::described() {
+        let text = gridcraft_engine::functions::params::describe(function, param).unwrap();
+        assert_ne!(language.tr(text), text, "{function} / {param}");
+    }
+    for item in gridcraft_engine::cmd::formulas::function_list() {
+        let description = item["description"].as_str().unwrap();
+        let translation = language.function_description(description).unwrap_or_else(|| panic!("No description for {}", item["name"]));
+        assert!(translation.chars().any(|ch| matches!(ch, 'А'..='я' | 'Ё' | 'ё')), "{description}");
+        let signature = item["signature"].as_str().unwrap();
+        let (_, body) = signature.split_once('(').unwrap();
+        for arg in body.trim_end_matches(')').split(", ") {
+            let name = arg.trim_matches(['[', ']']).trim_end_matches(|c: char| c.is_ascii_digit());
+            if !name.is_empty() && name != "..." {
+                assert!(language.function_argument(name).is_some(), "{signature}: {name}");
+            }
+        }
+    }
+}
+
 fn formulas_tab(width: f32) -> Harness {
     let mut session = Session::new();
     session.new_workbook();

@@ -230,6 +230,8 @@ fn sheet_of(s: &x::Sheet, styles: &[StyleId], unparsed: &mut bool) -> Sheet {
             // flags also counts as set by hand here (#1077).
             custom: c.custom_width,
             hidden: c.hidden,
+            filter_hidden: None,
+            manual_hidden: false,
             outline: c.outline,
             collapsed: c.collapsed,
             style: c.format.map(|f| style(Some(f))).filter(|&id| id != StyleId::DEFAULT),
@@ -244,6 +246,8 @@ fn sheet_of(s: &x::Sheet, styles: &[StyleId], unparsed: &mut bool) -> Sheet {
         let info = LineInfo {
             custom: row.custom_height,
             hidden: row.hidden,
+            filter_hidden: None,
+            manual_hidden: false,
             size: (row.custom_height || (px - sheet.default_row_height).abs() > 0.5).then_some(px),
             outline: row.outline,
             collapsed: row.collapsed,

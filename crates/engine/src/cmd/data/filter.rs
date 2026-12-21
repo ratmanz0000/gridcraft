@@ -3,7 +3,8 @@ use super::{
     AutoFilter, CellRef, EngineError, FilterCriterion, Json, Ordering, RangeRef, Result, Session, Sheet, Value, Workbook, bad, bool_param, col_param,
     data_target, edit, json,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+mod row_index;
 
 // ---------------------------------------------------------------- filter
 
@@ -14,6 +15,12 @@ pub(super) fn toggle_filter(s: &mut Session, p: &Json) -> Result<Json> {
     // The active cell belongs to the active sheet: on another sheet the table is the one at `range`.
     let at = if sheet == s.doc()?.wb.active_sheet() { s.doc()?.selection.active } else { r.start };
     let has = s.doc()?.wb.sheet(sheet).is_some_and(|sh| sh.autofilter.is_some());
+    if bool_param(p, "ensureTable").unwrap_or(false) {
+        if has || !s.doc()?.wb.sheet(sheet).is_some_and(|sh| sh.tables.iter().any(|t| t.header_row && t.range == r && t.filter_button)) {
+            return Err(bad("data.filter", "expected a table with active filter buttons"));
+        }
+        return install_filter(s, p);
+    }
     let in_table = s.doc()?.wb.sheet(sheet).and_then(|sh| sh.table_at(at).map(|t| t.name.clone()));
     if let Some(name) = in_table {
         // An explicit range over part of the table is refused, as when installing a filter on it.
@@ -47,7 +54,7 @@ pub(super) fn toggle_filter(s: &mut Session, p: &Json) -> Result<Json> {
                 sh.autofilter = None;
                 for r in filtered {
                     if let Some(info) = sh.rows.get_mut(&r) {
-                        info.hidden = false;
+                        info.set_filter_hidden(false);
                     }
                 }
                 // Rows another table's criteria hide stay hidden: evaluate each such table's saved
@@ -62,13 +69,13 @@ pub(super) fn toggle_filter(s: &mut Session, p: &Json) -> Result<Json> {
                     }
                     apply_filter(&mut cx.wb, sheet);
                     if let Some(sh) = cx.wb.sheet(sheet) {
-                        excluded.extend((range.start.row.saturating_add(1)..=range.end.row).filter(|r| sh.is_row_hidden(*r)));
+                        excluded.extend((range.start.row.saturating_add(1)..=range.end.row).filter(|r| sh.is_row_filtered(*r)));
                     }
                 }
                 if let Some(sh) = cx.wb.sheet_mut(sheet) {
                     sh.autofilter = None;
                     for r in excluded {
-                        sh.rows.entry(r).or_default().hidden = true;
+                        sh.rows.entry(r).or_default().set_filter_hidden(true);
                     }
                 }
                 cx.filter_changed = true;
@@ -84,7 +91,7 @@ pub(super) fn toggle_filter(s: &mut Session, p: &Json) -> Result<Json> {
             sh.autofilter = None;
             for r in filtered {
                 if let Some(info) = sh.rows.get_mut(&r) {
-                    info.hidden = false;
+                    info.set_filter_hidden(false);
                 }
             }
             cx.filter_changed = true;
@@ -92,6 +99,48 @@ pub(super) fn toggle_filter(s: &mut Session, p: &Json) -> Result<Json> {
         });
     }
     install_filter(s, p)
+}
+
+/// A blank row in an isolated list is a filterable blank. Stop at the
+/// nearest table or populated neighbouring column in either direction.
+fn single_column_list(sh: &Sheet, region: RangeRef, active: CellRef) -> RangeRef {
+    let col = active.col;
+    let mut first = 0;
+    let mut last = gridcraft_core::MAX_ROWS - 1;
+    for table in &sh.tables {
+        let t = table.range;
+        if t.start.col <= col && col <= t.end.col {
+            if t.end.row < active.row {
+                first = first.max(t.end.row + 1);
+            } else if t.start.row > active.row {
+                last = last.min(t.start.row - 1);
+            }
+        }
+    }
+    let band = RangeRef::new(CellRef::new(first, col.saturating_sub(1)), CellRef::new(last, (col + 1).min(gridcraft_core::MAX_COLS - 1)));
+    let populated = |range| {
+        sh.cells
+            .iter_range(range)
+            .filter(|(_, c)| c.has_content())
+            .map(|(at, _)| at)
+            .chain(sh.spill.keys().copied().filter(move |at| range.contains(*at)))
+    };
+    for at in populated(band).filter(|at| at.col != col) {
+        if at.row < active.row {
+            first = first.max(at.row + 1);
+        } else if at.row > active.row {
+            last = last.min(at.row - 1);
+        } else {
+            return region;
+        }
+    }
+    let mut top = last;
+    let mut bottom = first;
+    for at in populated(RangeRef::new(CellRef::new(first, col), CellRef::new(last, col))) {
+        top = top.min(at.row);
+        bottom = bottom.max(at.row);
+    }
+    if top <= active.row && active.row <= bottom { RangeRef::new(CellRef::new(top, col), CellRef::new(bottom, col)) } else { region }
 }
 
 /// Turn a sheet AutoFilter on over `p.range`, or over the data range of the selection.
@@ -108,6 +157,9 @@ fn install_filter(s: &mut Session, p: &Json) -> Result<Json> {
         let sh = d.wb.active().ok_or(EngineError::NoDocument)?;
         if p.get("range").is_none() && sh.table_at(d.selection.active).is_none() && d.selection.current().is_single() {
             r = crate::selection::current_region_outside_tables(sh, d.selection.active);
+            if r.width() == 1 {
+                r = single_column_list(sh, r, d.selection.active);
+            }
         }
         // A selected header row filters the data below it (#201).
         if p.get("range").is_none() && r.height() == 1 {
@@ -145,6 +197,14 @@ fn install_filter(s: &mut Session, p: &Json) -> Result<Json> {
             t.filter_button = true;
             let shift = r.start.col.saturating_sub(t.range.start.col);
             criteria = std::mem::take(&mut t.filter).into_iter().filter_map(|(o, c)| Some((o.checked_sub(shift)?, c))).collect();
+        }
+        // Without prior criteria, existing hidden rows came from manual hiding or outlines.
+        if criteria.is_empty() && sh.filter_row_spans().is_empty() {
+            for (_, info) in sh.rows.range_mut(r.start.row..=r.end.row) {
+                if info.hidden && info.filter_hidden.is_none() {
+                    info.set_manual_hidden(true);
+                }
+            }
         }
         sh.autofilter = Some(AutoFilter { range: r, criteria });
         Ok(json!({"filter": true, "range": r.a1()}))
@@ -188,6 +248,23 @@ pub(super) fn filter_by(s: &mut Session, p: &Json) -> Result<Json> {
         let blanks = bool_param(p, "blanks").unwrap_or_else(|| values.iter().any(|v| v.trim().is_empty()));
         values.retain(|v| !v.trim().is_empty());
         Some(FilterCriterion::Values { values, blanks, identities })
+    } else if let Some(input) = p.get("conditions") {
+        let mut rules = Vec::new();
+        for rule in input.as_array().ok_or_else(|| bad("data.filterBy", "expected a list of conditions"))? {
+            let op = rule.get("op").and_then(Json::as_str).unwrap_or_default();
+            if !matches!(op, "=" | "<>" | ">" | ">=" | "<" | "<=") {
+                return Err(bad("data.filterBy", "invalid filter comparison"));
+            }
+            let value = rule.get("value").ok_or_else(|| bad("data.filterBy", "missing condition value"))?;
+            rules.push((op.to_owned(), crate::cmd::edit::json_to_input(value)));
+        }
+        let and = bool_param(p, "and").unwrap_or(true);
+        Some(match rules.as_slice() {
+            [] => return Err(bad("data.filterBy", "empty condition list")),
+            [a] => FilterCriterion::Custom { a: a.clone(), b: None, and },
+            [a, b] => FilterCriterion::Custom { a: a.clone(), b: Some(b.clone()), and },
+            _ => FilterCriterion::Conditions { rules, and },
+        })
     } else if let Some(c) = p.get("custom") {
         let a =
             (c.get("op").and_then(Json::as_str).unwrap_or("=").to_string(), c.get("value").map(crate::cmd::edit::json_to_input).unwrap_or_default());
@@ -203,15 +280,30 @@ pub(super) fn filter_by(s: &mut Session, p: &Json) -> Result<Json> {
     } else {
         bool_param(p, "aboveAverage").map(FilterCriterion::AboveAverage)
     };
+    let mask = row_index::lookup(&s.doc()?.wb, sheet, col, crit.as_ref());
     edit(s, |cx| {
         let sh = cx.sheet_mut(sheet)?;
+        // An imported range can already have dropdowns without any criteria.
+        // Capture pre-existing hidden rows before the first criterion is installed.
+        if af.criteria.is_empty() {
+            let spans = sh.filter_row_spans();
+            for (&row, info) in sh.rows.range_mut(af.range.start.row..=af.range.end.row) {
+                if info.hidden && info.filter_hidden.is_none() && !spans.iter().any(|&(a, b)| (a..=b).contains(&row)) {
+                    info.set_manual_hidden(true);
+                }
+            }
+        }
         if let Some(a) = sh.autofilter.as_mut() {
             a.criteria.retain(|(o, _)| *o != off);
             if let Some(c) = crit.clone() {
                 a.criteria.push((off, c));
             }
         }
-        apply_filter(&mut cx.wb, sheet);
+        if let Some(mask) = mask {
+            mask.apply(sh, af.range.start.row + 1);
+        } else {
+            apply_filter(&mut cx.wb, sheet);
+        }
         cx.filter_changed = true;
         Ok(Json::Null)
     })?;
@@ -403,45 +495,73 @@ fn cell_identity_token(wb: &Workbook, sh: &Sheet, c: CellRef, base: &str, shown:
     }
 }
 
-/// Whether stored checklist identity `id` distinguishes formula vs constant rows for `base`.
-fn id_splits_base(id: &str, base: &str) -> bool {
-    let stored = |rest| normalized_identity_base(rest).filter(|(b, _)| b == base);
-    id.strip_prefix("c:").and_then(stored).is_some_and(|(_, tail)| tail.is_none())
-        || id.strip_prefix("f:").and_then(stored).is_some_and(|(_, tail)| tail.is_some())
+/// Decode each selected identity once, including older ASCII-folded workbooks.
+#[derive(Default)]
+struct IdentityIndex {
+    primary: bool,
+    direct: HashSet<String>,
+    split: HashSet<String>,
+    constants: HashSet<String>,
+    formulas: HashSet<(String, String)>,
+    whitespace: HashSet<(String, String)>,
+    formatted: HashSet<String>,
+    slicers: HashSet<String>,
 }
 
-/// Checks whether a non-blank cell with formatted value `shown` matches any primary stored identity (`d:`, `c:`, `f:`, `w:`, `s:`).
-fn row_matches_primary_identities(wb: &Workbook, sh: &Sheet, c: CellRef, v: &Value, shown: &str, identities: &[String]) -> bool {
-    let base = cell_base_token(v, shown);
-    // Stored bases are re-folded, so identities saved with ASCII-only folding match every row of their merged entry.
-    let stored = |rest| normalized_identity_base(rest).filter(|(b, _)| *b == base).map(|(_, tail)| tail);
-    let mut formula_enc: Option<Option<String>> = None;
-    let mut slicer_enc: Option<Option<String>> = None;
-    identities.iter().any(|id| {
-        if let Some(rest) = id.strip_prefix("d:") {
-            stored(rest) == Some(None)
-        } else if let Some(rest) = id.strip_prefix("c:") {
-            if stored(rest) != Some(None) {
-                return false;
+impl IdentityIndex {
+    fn new(ids: &[String]) -> Self {
+        let mut index = Self::default();
+        for id in ids {
+            if let Some(ws) = id.strip_prefix("fmtws:") {
+                index.formatted.insert(ws.to_owned());
+                continue;
             }
-            formula_enc.get_or_insert_with(|| visible_formula_text(wb, sh, c).map(|ft| pct_encode(&ft.trim().to_ascii_lowercase()))).is_none()
-        } else if let Some(rest) = id.strip_prefix("f:") {
-            let Some(Some(tail)) = stored(rest) else {
-                return false;
-            };
-            formula_enc.get_or_insert_with(|| visible_formula_text(wb, sh, c).map(|ft| pct_encode(&ft.trim().to_ascii_lowercase()))).as_deref()
-                == Some(tail)
-        } else if let Some(rest) = id.strip_prefix("w:") {
-            let Some(Some(tail)) = stored(rest) else {
-                return false;
-            };
-            shown.trim().is_empty() && pct_encode(&shown.to_ascii_lowercase()) == tail
-        } else if let Some(rest) = id.strip_prefix("s:") {
-            slicer_enc.get_or_insert_with(|| slicer_tile_of(v, shown).map(|t| pct_encode(&t.to_lowercase()))).as_deref() == Some(rest)
-        } else {
-            false
+            index.primary = true;
+            let Some((kind, rest)) = id.split_once(':') else { continue };
+            if kind == "s" {
+                index.slicers.insert(rest.to_owned());
+                continue;
+            }
+            let Some((base, tail)) = normalized_identity_base(rest) else { continue };
+            match (kind, tail) {
+                ("d", None) => {
+                    index.direct.insert(base);
+                }
+                ("c", None) => {
+                    index.split.insert(base.clone());
+                    index.constants.insert(base);
+                }
+                ("f", Some(t)) => {
+                    index.split.insert(base.clone());
+                    index.formulas.insert((base, t.to_owned()));
+                }
+                ("w", Some(t)) => {
+                    index.whitespace.insert((base, t.to_owned()));
+                }
+                _ => {}
+            }
         }
-    })
+        index
+    }
+
+    fn matches(&self, wb: &Workbook, sh: &Sheet, c: CellRef, v: &Value, shown: &str) -> bool {
+        if !self.slicers.is_empty() && slicer_tile_of(v, shown).is_some_and(|t| self.slicers.contains(&pct_encode(&t.to_lowercase()))) {
+            return true;
+        }
+        let base = cell_base_token(v, shown);
+        if self.direct.contains(&base)
+            || (!self.whitespace.is_empty()
+                && shown.trim().is_empty()
+                && self.whitespace.contains(&(base.clone(), pct_encode(&shown.to_ascii_lowercase()))))
+        {
+            return true;
+        }
+        self.split.contains(&base)
+            && match visible_formula_text(wb, sh, c) {
+                None => self.constants.contains(&base),
+                Some(ft) => self.formulas.contains(&(base, pct_encode(&ft.trim().to_ascii_lowercase()))),
+            }
+    }
 }
 
 /// Header-and-data range covered by a table's own AutoFilter (excluding any totals row).
@@ -490,6 +610,7 @@ struct PreparedFilter<'a> {
     range: RangeRef,
     criteria: &'a [(u32, FilterCriterion)],
     criterion_blanks: Vec<bool>,
+    indexes: HashMap<usize, IdentityIndex>,
     criterion_values: HashMap<usize, ValueKeys>,
     col_stats: HashMap<usize, (Option<f64>, f64)>,
 }
@@ -538,7 +659,15 @@ impl<'a> PreparedFilter<'a> {
                 col_stats.insert(i, (thr, avg));
             }
         }
-        Self { range, criteria, criterion_blanks, criterion_values, col_stats }
+        let indexes = criteria
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, c))| match c {
+                FilterCriterion::Values { identities, .. } if !identities.is_empty() => Some((i, IdentityIndex::new(identities))),
+                _ => None,
+            })
+            .collect();
+        Self { range, criteria, criterion_blanks, criterion_values, col_stats, indexes }
     }
 
     fn preformatted(&self, i: usize, row: u32) -> Option<&str> {
@@ -570,19 +699,17 @@ impl<'a> PreparedFilter<'a> {
         let shown = || known_shown.or_else(|| self.preformatted(i, row)).unwrap_or_else(|| formatted.get_or_init(|| formatted_value(wb, sh, c, &v)));
         let text = || display_text(wb, sh, c, shown());
         match crit {
-            FilterCriterion::Values { values, blanks, identities } => {
+            FilterCriterion::Values { values, blanks, .. } => {
                 let matches_non_blank = || {
                     let shown = shown();
-                    if identities
-                        .iter()
-                        .filter_map(|id| id.strip_prefix("fmtws:"))
-                        .any(|ws_enc| shown.trim().is_empty() && pct_encode(&shown.to_ascii_lowercase()) == ws_enc)
-                    {
+                    let index = self.indexes.get(&i);
+                    if index.is_some_and(|idx| {
+                        !idx.formatted.is_empty() && shown.trim().is_empty() && idx.formatted.contains(&pct_encode(&shown.to_ascii_lowercase()))
+                    }) {
                         return true;
                     }
-                    let has_primary = identities.iter().any(|id| !id.starts_with("fmtws:"));
-                    if has_primary {
-                        row_matches_primary_identities(wb, sh, c, &v, shown, identities)
+                    if let Some(idx) = index.filter(|idx| idx.primary) {
+                        idx.matches(wb, sh, c, &v, shown)
                     } else {
                         self.criterion_values.get(&i).is_some_and(|keys| {
                             keys.labels.contains_key(&filter_case_key(text().trim()))
@@ -609,6 +736,11 @@ impl<'a> PreparedFilter<'a> {
                 } else {
                     matches_non_blank()
                 }
+            }
+            FilterCriterion::Conditions { rules, and } => {
+                let text = text();
+                let matches = |(op, value): &(String, String)| custom_ok(&v, &text, op, value);
+                if *and { rules.iter().all(matches) } else { rules.iter().any(matches) }
             }
             FilterCriterion::Custom { a, b, and } => {
                 let text = text();
@@ -739,7 +871,7 @@ pub(crate) fn migrate_loaded_autofilters(wb: &mut Workbook) {
         {
             for row in unhide {
                 if let Some(info) = shm.rows.get_mut(&row) {
-                    info.hidden = false;
+                    info.set_filter_hidden(false);
                 }
             }
         }
@@ -784,20 +916,13 @@ pub(crate) fn apply_filter(wb: &mut Workbook, sheet: usize) {
 
 /// Evaluates `criteria` over `af_range` on `sheet` and updates row visibility.
 fn apply_criteria_range(wb: &mut Workbook, sheet: usize, af_range: RangeRef, criteria: &[(u32, FilterCriterion)]) {
-    let hide: Vec<(u32, bool)> = if let Some(sh) = wb.sheet(sheet) {
-        let prepared = PreparedFilter::new(wb, sh, af_range, criteria);
-        (prepared.range.start.row.saturating_add(1)..=prepared.range.end.row).map(|row| (row, !prepared.row_passes(wb, sh, row, false))).collect()
-    } else {
-        return;
-    };
+    let Some(sh) = wb.sheet(sheet) else { return };
+    let prepared = PreparedFilter::new(wb, sh, af_range, criteria);
+    let first = prepared.range.start.row.saturating_add(1);
+    let len = prepared.range.end.row.saturating_sub(prepared.range.start.row) as usize;
+    let mask = row_index::Mask::build(len, |i| !prepared.row_passes(wb, sh, first + i as u32, false));
     let Some(shm) = wb.sheet_mut(sheet) else { return };
-    for (row, h) in hide {
-        if h {
-            shm.rows.entry(row).or_default().hidden = true;
-        } else if let Some(e) = shm.rows.get_mut(&row) {
-            e.hidden = false;
-        }
-    }
+    mask.apply(shm, first);
 }
 
 /// Clears all active AutoFilter criteria on the active worksheet.
@@ -847,7 +972,9 @@ pub fn filter_search_matches(label: &str, query: &str) -> bool {
     }
     let label = label.to_lowercase();
     if !query.contains(['*', '?']) {
-        return label.contains(query);
+        return label.contains(query)
+            || (label.contains(char::is_whitespace) || query.contains(char::is_whitespace))
+                && label.replace(char::is_whitespace, "").contains(&query.replace(char::is_whitespace, ""));
     }
     let tail = if query.chars().rev().take_while(|&c| c == '~').count() % 2 == 1 { "~*" } else { "*" };
     crate::cmd::edit::wildcard(&label, &format!("*{query}{tail}"))
@@ -917,13 +1044,18 @@ pub fn filter_choices_selection_localized(
     choices: &[FilterChoice],
     tr: impl Fn(&'static str) -> &'static str,
 ) -> Vec<FilterChoice> {
-    let mut edited: std::collections::BTreeMap<Option<String>, bool> = std::collections::BTreeMap::new();
+    let selection = column_filter_choices(wb, sheet, col, false, tr);
+    merge_filter_choices(selection, choices)
+}
+
+/// Apply checklist edits by identity while retaining choices hidden by other columns.
+pub fn merge_filter_choices(mut selection: Vec<FilterChoice>, choices: &[FilterChoice]) -> Vec<FilterChoice> {
+    let mut edited = HashMap::with_capacity(choices.len());
     for c in choices {
-        *edited.entry(c.identity.clone()).or_insert(false) |= c.checked;
+        *edited.entry(c.identity.as_deref()).or_insert(false) |= c.checked;
     }
-    let mut selection = column_filter_choices(wb, sheet, col, false, tr);
     for c in &mut selection {
-        if let Some(&checked) = edited.get(&c.identity) {
+        if let Some(&checked) = edited.get(&c.identity.as_deref()) {
             c.checked = checked;
         }
     }
@@ -947,6 +1079,77 @@ pub fn filter_selection(wb: &Workbook, sheet: usize, col: u32, choices: &[(Strin
 }
 
 fn column_filter_choices(wb: &Workbook, sheet: usize, col: u32, eligible_only: bool, tr: impl Fn(&'static str) -> &'static str) -> Vec<FilterChoice> {
+    build_choices(wb, sheet, col, eligible_only, tr, None, &mut row_index::Scan::default())
+}
+
+/// Prepare eligible entries and, when necessary, a whole-column selection in one scan.
+pub fn prepare_filter_menu(
+    wb: &Workbook,
+    sheet: usize,
+    col: u32,
+    tr: impl Fn(&'static str) -> &'static str,
+) -> (Vec<FilterChoice>, Option<Vec<FilterChoice>>) {
+    let cascading = wb
+        .sheet(sheet)
+        .and_then(|sh| sh.autofilter.as_ref())
+        .is_some_and(|af| af.criteria.iter().any(|(off, _)| af.range.start.col.checked_add(*off) != Some(col)));
+    let mut full = cascading.then(Vec::new);
+    let choices = build_choices(wb, sheet, col, true, tr, full.as_mut(), &mut row_index::Scan::default());
+    (choices, full)
+}
+
+/// As prepare_filter_menu, retaining an index for a subsequent checklist operation on this snapshot.
+pub fn prepare_filter_menu_indexed(
+    wb: &std::sync::Arc<Workbook>,
+    sheet: usize,
+    col: u32,
+    tr: impl Fn(&'static str) -> &'static str,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> (Vec<FilterChoice>, Option<Vec<FilterChoice>>) {
+    let Some(af) = wb.sheet(sheet).and_then(|s| s.autofilter.as_ref()) else { return Default::default() };
+    let cascading = af.criteria.iter().any(|(off, _)| af.range.start.col.checked_add(*off) != Some(col));
+    let mut full = cascading.then(Vec::new);
+    let mut scan = row_index::Scan::new(wb, sheet, col, af, cancelled);
+    let choices = build_choices(wb, sheet, col, true, tr, full.as_mut(), &mut scan);
+    if scan.cancelled() {
+        return Default::default();
+    }
+    scan.publish();
+    (choices, full)
+}
+
+type ChoiceBucket = ((u8, i64, String), FilterChoice, (String, &'static str));
+type Buckets = std::collections::BTreeMap<Option<String>, ChoiceBucket>;
+
+fn accumulate(map: &mut Buckets, entry: ChoiceBucket) {
+    map.entry(entry.1.identity.clone())
+        .and_modify(|(_, choice, _)| {
+            choice.checked |= entry.1.checked;
+            choice.count += 1;
+            if choice.date != entry.1.date {
+                choice.date = None;
+            }
+        })
+        .or_insert(entry);
+}
+
+// General displays short integers verbatim. Materialize strings once per
+// distinct number in numeric order, without sorting the owned labels.
+fn integer_choice(n: u32, count: usize) -> FilterChoice {
+    let label = n.to_string();
+    let identity = Some(format!("d:n:{label}:{label}"));
+    FilterChoice { value: Some(label.clone()), label, identity, count, checked: true, date: None }
+}
+
+fn build_choices(
+    wb: &Workbook,
+    sheet: usize,
+    col: u32,
+    eligible_only: bool,
+    tr: impl Fn(&'static str) -> &'static str,
+    full: Option<&mut Vec<FilterChoice>>,
+    scan: &mut row_index::Scan<'_>,
+) -> Vec<FilterChoice> {
     let blanks = tr("(Blanks)");
     let (number, text, boolean, error) = (tr("number"), tr("text"), tr("boolean"), tr("error"));
     let (result, formula, value, formatted_blank) = (tr("result"), tr("formula"), tr("value"), tr("formatted blank"));
@@ -957,34 +1160,74 @@ fn column_filter_choices(wb: &Workbook, sheet: usize, col: u32, eligible_only: b
     }
     let off = col - af.range.start.col;
     let selected = af.criteria.iter().enumerate().find(|(_, (o, _))| *o == off);
-    let selected_identities = match selected {
-        Some((_, (_, FilterCriterion::Values { identities, .. }))) if !identities.is_empty() => Some(identities.as_slice()),
-        _ => None,
-    };
     let prepared = PreparedFilter::new(wb, sh, af.range, &af.criteria);
-    type ChoiceBucket = ((u8, i64, String), FilterChoice, (String, &'static str));
-    let mut seen: std::collections::BTreeMap<Option<String>, ChoiceBucket> = std::collections::BTreeMap::new();
+    let mut seen = Buckets::new();
+    let mut all = Buckets::new();
+    let mut integers = std::collections::BTreeMap::<u32, usize>::new();
+    let mut simple = scan.enabled() && af.criteria.is_empty() && !sh.show_formulas && full.is_none();
     // Imported end rows cannot add choices beyond the grid either.
-    for row in
-        af.range.start.row.saturating_add(1)..=af.range.end.row.min(af.range.start.row.saturating_add(1_000_000)).min(gridcraft_core::MAX_ROWS - 1)
-    {
-        if eligible_only && !prepared.row_matches_other_columns(wb, sh, row, off) {
+    let mut repeats: HashMap<_, Option<String>> = HashMap::new();
+    for row in af.range.start.row.saturating_add(1)..=af.range.end.row.min(gridcraft_core::MAX_ROWS - 1) {
+        if row % 1024 == 0 && scan.cancelled() {
+            return vec![];
+        }
+        let eligible = !eligible_only || prepared.row_matches_other_columns(wb, sh, row, off);
+        if !eligible && full.is_none() {
             continue;
         }
         let c = CellRef::new(row, col);
         let v = sh.value(c);
+        if simple && let Value::Number(n) = v {
+            if (0.0..1e9).contains(&n) && n.fract() == 0.0 && wb.styles.get(sh.style_id(c)).num_fmt.as_str() == "General" {
+                let key = n as u32;
+                *integers.entry(key).or_default() += 1;
+                scan.integer(key);
+                continue;
+            }
+            // Another format can share an identity with a previous integer.
+            simple = false;
+            if !integers.is_empty() {
+                scan.discard();
+                for (key, count) in std::mem::take(&mut integers) {
+                    accumulate(&mut seen, (sort_key(&Value::Number(key as f64)), integer_choice(key, count), (number.to_owned(), number)));
+                }
+            }
+        }
+        let key = if full.is_none() && selected.is_none() && !sh.show_formulas && scan.enabled() {
+            row_index::Key::of(&v).map(|k| (k, sh.style_id(c)))
+        } else {
+            None
+        };
+        if let Some(saved) = key.as_ref().and_then(|k| repeats.get(k))
+            && let Some((_, choice, _)) = seen.get_mut(saved)
+        {
+            choice.count += 1;
+            scan.record(choice.identity.as_deref(), eligible);
+            continue;
+        }
+        let record = |entry: ChoiceBucket| {
+            scan.record(entry.1.identity.as_deref(), eligible);
+            if let Some(key) = key
+                && repeats.len() < 4096
+            {
+                repeats.insert(key, entry.1.identity.clone());
+            }
+            if full.is_some() {
+                if !eligible {
+                    accumulate(&mut all, entry);
+                    return;
+                }
+                accumulate(&mut all, entry.clone());
+            }
+            accumulate(&mut seen, entry);
+        };
         if filter_dropdown_blank(&v) {
             let on = selected.is_none_or(|(i, (crit_off, crit))| prepared.criterion_matches(wb, sh, row, i, *crit_off, crit, false, false, None));
-            seen.entry(None)
-                .and_modify(|(_, entry, _)| {
-                    entry.checked |= on;
-                    entry.count += 1;
-                })
-                .or_insert((
-                    sort_key(&Value::Empty),
-                    FilterChoice { label: blanks.to_string(), value: None, identity: None, checked: on, count: 1, date: None },
-                    (String::new(), ""),
-                ));
+            record((
+                sort_key(&Value::Empty),
+                FilterChoice { label: blanks.to_string(), value: None, identity: None, checked: on, count: 1, date: None },
+                (String::new(), ""),
+            ));
             continue;
         }
         // Each row is formatted once; its label, identity and checkbox all reuse the text.
@@ -998,7 +1241,7 @@ fn column_filter_choices(wb: &Workbook, sheet: usize, col: u32, eligible_only: b
         let t = display_text(wb, sh, c, shown);
         let on = selected.is_none_or(|(i, (crit_off, crit))| prepared.criterion_matches(wb, sh, row, i, *crit_off, crit, false, false, Some(shown)));
         let base = cell_base_token(&v, shown);
-        let split_formulas = sh.show_formulas || selected_identities.is_some_and(|ids| ids.iter().any(|id| id_splits_base(id, &base)));
+        let split_formulas = sh.show_formulas || selected.and_then(|(i, _)| prepared.indexes.get(&i)).is_some_and(|idx| idx.split.contains(&base));
         let split_fmtws = true;
         let id = cell_identity_token(wb, sh, c, &base, shown, split_formulas, split_fmtws);
         let val_trimmed = v.display().trim().to_string();
@@ -1034,19 +1277,17 @@ fn column_filter_choices(wb: &Workbook, sheet: usize, col: u32, eligible_only: b
         } else {
             None
         };
-        seen.entry(Some(id.clone()))
-            .and_modify(|(_, entry, _)| {
-                entry.checked |= on;
-                entry.count += 1;
-                if entry.date != date {
-                    entry.date = None;
-                }
-            })
-            .or_insert((
-                sort,
-                FilterChoice { label: base_label, value: raw_value, identity: Some(id), checked: on, count: 1, date },
-                (qualifier, kind_label),
-            ));
+        record((
+            sort,
+            FilterChoice { label: base_label, value: raw_value, identity: Some(id), checked: on, count: 1, date },
+            (qualifier, kind_label),
+        ));
+    }
+    if scan.cancelled() {
+        return vec![];
+    }
+    if let Some(output) = full {
+        *output = qualify_choices(all.into_iter().collect());
     }
     let mut values: Vec<_> = seen.into_iter().collect();
     values.sort_by(|(id_a, (sort_a, choice_a, _)), (id_b, (sort_b, choice_b, _))| {
@@ -1058,25 +1299,60 @@ fn column_filter_choices(wb: &Workbook, sheet: usize, col: u32, eligible_only: b
             .then_with(|| gridcraft_core::compare_text(&choice_a.label, &choice_b.label))
             .then_with(|| id_a.cmp(id_b))
     });
-    let mut label_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for (_, (_, choice, _)) in &values {
-        *label_counts.entry(choice.label.clone()).or_insert(0) += 1;
+    if integers.is_empty() {
+        return qualify_choices(values);
+    }
+    // Text that looks numeric needs the normal type qualifiers.
+    if values.iter().any(|(_, (_, c, _))| c.label.parse::<u32>().is_ok_and(|n| integers.contains_key(&n))) {
+        let mut combined = Vec::with_capacity(integers.len() + values.len());
+        for (key, count) in integers {
+            combined.push((None, (sort_key(&Value::Number(key as f64)), integer_choice(key, count), (number.to_owned(), number))));
+        }
+        combined.append(&mut values);
+        return qualify_choices(combined);
+    }
+    let mut choices = Vec::with_capacity(integers.len() + values.len());
+    for (key, count) in integers {
+        if choices.len().is_multiple_of(1024) && scan.cancelled() {
+            return vec![];
+        }
+        choices.push(integer_choice(key, count));
+    }
+    choices.extend(qualify_choices(values));
+    choices
+}
+
+// Borrow labels only during the scan so qualification can then move or edit them.
+fn duplicate_labels<'a>(labels: impl ExactSizeIterator<Item = &'a str>) -> Vec<bool> {
+    let mut first = HashMap::with_capacity(labels.len());
+    let mut duplicates = vec![false; labels.len()];
+    for (i, label) in labels.enumerate() {
+        if let Some(previous) = first.insert(label, i) {
+            duplicates[previous] = true;
+            duplicates[i] = true;
+        }
+    }
+    duplicates
+}
+
+fn qualify_choices(values: Vec<(Option<String>, ChoiceBucket)>) -> Vec<FilterChoice> {
+    let duplicates = duplicate_labels(values.iter().map(|(_, (_, choice, _))| choice.label.as_str()));
+    if !duplicates.contains(&true) {
+        return values.into_iter().map(|(_, (_, choice, _))| choice).collect();
     }
     let mut qualified: Vec<(FilterChoice, &'static str)> = values
         .into_iter()
-        .map(|(_, (_, mut choice, (qualifier, kind_label)))| {
-            if label_counts.get(&choice.label).copied().unwrap_or(0) > 1 && !qualifier.is_empty() {
+        .zip(duplicates)
+        .map(|((_, (_, mut choice, (qualifier, kind_label))), duplicate)| {
+            if duplicate && !qualifier.is_empty() {
                 choice.label = format!("{} ({qualifier})", choice.label);
             }
             (choice, kind_label)
         })
         .collect();
-    let mut qualified_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for (choice, _) in &qualified {
-        *qualified_counts.entry(choice.label.clone()).or_insert(0) += 1;
-    }
-    for (choice, kind_label) in &mut qualified {
-        if qualified_counts.get(&choice.label).copied().unwrap_or(0) > 1 && !kind_label.is_empty() {
+    let duplicates = duplicate_labels(qualified.iter().map(|(choice, _)| choice.label.as_str()));
+    for ((choice, kind_label), duplicate) in qualified.iter_mut().zip(duplicates) {
+        if duplicate && !kind_label.is_empty() {
             if let Some(stem) = choice.label.strip_suffix(')') {
                 choice.label = format!("{stem}, {kind_label})");
             } else {
@@ -1095,6 +1371,44 @@ pub fn filter_values(wb: &Workbook, sheet: usize, col: u32) -> Vec<(String, bool
 #[cfg(test)]
 mod unicode_filter_tests {
     use super::*;
+
+    #[test]
+    fn indexed_choices_match_general_for_mixed_integer_columns() {
+        for end in [6, 8, 9] {
+            let mut s = Session::new();
+            s.new_workbook();
+            s.execute("range.setValues", json!({"range": "A1", "values": [["Key"],[10],[2],[0],[10],[999999999],["2"],["X"],[0.5]]})).unwrap();
+            s.execute("data.filter", json!({"range":format!("A1:A{end}")})).unwrap();
+            let wb = &s.doc().unwrap().wb;
+            assert_eq!(prepare_filter_menu_indexed(wb, 0, 0, std::convert::identity, None), prepare_filter_menu(wb, 0, 0, std::convert::identity));
+        }
+    }
+
+    #[test]
+    fn indexed_choices_recheck_after_edit() {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range": "A1", "values": [["City"],["X"],["Y"],["X"]]})).unwrap();
+        s.execute("data.filter", json!({"range":"A1:A4"})).unwrap();
+        let (choices, _) = prepare_filter_menu_indexed(&s.doc().unwrap().wb, 0, 0, std::convert::identity, None);
+        let params = filter_choices_params("A", &choices.iter().map(|c| (c, c.label == "Y")).collect::<Vec<_>>());
+        s.execute("data.filterBy", params.clone()).unwrap();
+        assert!(is_hidden(&s, 1) && !is_hidden(&s, 2) && is_hidden(&s, 3));
+        prepare_filter_menu_indexed(&s.doc().unwrap().wb, 0, 0, std::convert::identity, None);
+        s.execute("range.setValues", json!({"range":"A4","values":[["Y"]]})).unwrap();
+        s.execute("data.filterBy", params).unwrap();
+        assert!(!is_hidden(&s, 3));
+    }
+
+    #[test]
+    fn indexed_choices_include_last_grid_row() {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range":"A1048576","values":[["last"]]})).unwrap();
+        s.execute("data.filter", json!({"range":"A1:A1048576"})).unwrap();
+        let (choices, _) = prepare_filter_menu_indexed(&s.doc().unwrap().wb, 0, 0, std::convert::identity, None);
+        assert!(choices.iter().any(|c| c.label == "last"));
+    }
 
     fn is_hidden(s: &Session, row: u32) -> bool {
         s.doc().unwrap().wb.active().unwrap().rows.get(&row).is_some_and(|info| info.hidden)
@@ -1310,12 +1624,67 @@ mod unicode_filter_tests {
     #[test]
     fn menu_masks_match_substrings_and_escaped_literals() {
         use super::filter_search_matches as matches;
+        assert!(matches("АБ\u{a0} 123", "аб123"));
+        assert!(matches("АБ123", "аб 123"));
         assert!(matches("Web-PROD-014", "prod-01?"));
         assert!(matches("Москва 123 Север", "моск*сев"));
         assert!(matches("part*2", "~*2"));
         assert!(!matches("part02", "~*2"));
         assert!(matches("ab1~cd", "b?~"));
         assert!(!matches("ab1cd", "b?~"));
+    }
+
+    #[test]
+    fn conditions_after_the_second_affect_both_join_modes() {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range":"A1","values":[["N"],[1],[2],[3],[4],[5]]})).unwrap();
+        s.execute("data.filter", json!({"range":"A1:A6"})).unwrap();
+        for (and, rules, hidden) in [
+            (true, json!([{"op":">","value":1},{"op":"<","value":5},{"op":"<>","value":3}]), 3),
+            (false, json!([{"op":"=","value":1},{"op":"=","value":3},{"op":"=","value":5}]), 2),
+        ] {
+            let result = s.execute("data.filterBy", json!({"column":"A","conditions":rules,"and":and})).unwrap();
+            assert_eq!(result["hiddenRows"], hidden);
+        }
+    }
+
+    #[test]
+    fn one_column_filter_spans_blank_rows_without_a_helper_column() {
+        for active in ["C2", "C4", "C6"] {
+            let mut s = Session::new();
+            s.new_workbook();
+            s.execute("range.setValues", json!({"range":"C2","values":[["City"],["X"],[null],[null],["Y"]]})).unwrap();
+            s.execute("selection.set", json!({"cell":active})).unwrap();
+            let result = s.execute("data.filter", json!({})).unwrap();
+            assert_eq!(result["range"], "C2:C6");
+            let choices = filter_choices(&s.doc().unwrap().wb, 0, 2);
+            assert!(choices.iter().any(|c| c.value.is_none() && c.count == 2));
+            let applied = s.execute("data.filterBy", json!({"column":"C","values":["Y"]})).unwrap();
+            assert_eq!(applied["hiddenRows"], 3);
+        }
+    }
+
+    #[test]
+    fn prepared_cascade_keeps_hidden_choices_without_reformatting_on_apply() {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range":"A1","values":[["City","Zone"],["X","a"],["X","b"],["Y","b"],[null,"a"]]})).unwrap();
+        s.execute("data.filter", json!({"range":"A1:B5"})).unwrap();
+        s.execute("data.filterBy", json!({"column":"B","values":["a"]})).unwrap();
+        let wb = &s.doc().unwrap().wb;
+        let (mut choices, full) = prepare_filter_menu(wb, 0, 0, std::convert::identity);
+        assert_eq!(choices, filter_choices(wb, 0, 0));
+        for c in &mut choices {
+            c.checked = c.value.is_none();
+        }
+        let mut expected = filter_choices_selection(wb, 0, 0, &choices);
+        FORMAT_CALLS.with(|n| n.set(0));
+        let mut actual = merge_filter_choices(full.unwrap(), &choices);
+        assert_eq!(FORMAT_CALLS.with(std::cell::Cell::get), 0);
+        actual.sort_by_key(|c| c.identity.clone());
+        expected.sort_by_key(|c| c.identity.clone());
+        assert_eq!(actual, expected);
     }
 
     #[test]

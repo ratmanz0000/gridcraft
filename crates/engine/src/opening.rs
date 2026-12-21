@@ -1,8 +1,12 @@
 //! One background calculation per session bounds memory when several books open.
 use super::{Calc, DocState, EngineError, Result, Session, Workbook};
+use crate::io::OpenCache;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{Builder, JoinHandle};
+
+#[cfg(test)]
+mod preview_tests;
 
 struct Progress {
     start: std::time::Instant,
@@ -76,7 +80,7 @@ impl Session {
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 status.set("Reading worksheets…");
-                let (mut wb, warnings, reusable) = crate::io::staged_workbook(&name, &bytes, format, |phase| status.set(phase))?;
+                let (mut wb, warnings, cache) = crate::io::staged_workbook(&name, &bytes, format, |phase| status.set(phase))?;
                 status.set("Checking saved results…");
                 if let Some(mut log) = status.log.as_ref() {
                     use std::io::Write;
@@ -93,13 +97,13 @@ impl Session {
                         }
                     }
                     let _ = writeln!(log, "format={format:?} sheets={} formulas={formulas} missing={missing} arrays={arrays} vba={} macros={} refresh={} iterative={} mode={:?}",
-                        wb.sheets.len(), wb.vba_project.is_some(), wb.macros.len(), !reusable, wb.calc.iterative, wb.calc.mode);
+                        wb.sheets.len(), wb.vba_project.is_some(), wb.macros.len(), cache != OpenCache::Reuse, wb.calc.iterative, wb.calc.mode);
                 }
                 drop(bytes);
                 wb.region = region;
                 wb.source_dir = directory;
                 wb.source_path = source;
-                let (calc,cached,repair)=prepare_open_calc(&mut wb,format,reusable,|phase|status.set(phase));
+                let (calc, cached, repair) = prepare_open_calc(&mut wb, format, cache, |phase| status.set(phase));
                 status.set(if cached { "Opening with saved results…" } else if wb.opening_recalc { "Background recalculation required…" } else { "Preparing workbook view…" });
                 Ok(Prepared { wb, warnings, calc, cached, repair, format })
             })
@@ -217,16 +221,27 @@ fn cached_formulas(wb: &Workbook, minimum: usize, allow_repair: bool) -> std::re
 
 /// Carry incomplete cached formulas alongside edits so the worker repairs
 /// their dependent closure after building the graph, even after a restart.
-pub(super) fn prepare_open_calc(wb: &mut Workbook, format: gridcraft_xlsx::Format, reusable: bool, status: impl Fn(&'static str)) -> (Calc, bool, Vec<gridcraft_calc::Key>) {
+pub(super) fn prepare_open_calc(
+    wb: &mut Workbook,
+    format: gridcraft_xlsx::Format,
+    cache: OpenCache,
+    status: impl Fn(&'static str),
+) -> (Calc, bool, Vec<gridcraft_calc::Key>) {
     let mut calc = Calc::new();
     let xlsx = format == gridcraft_xlsx::Format::Xlsx;
-    let allow_arrays = xlsx && reusable && !wb.calc.iterative && wb.write_reservation.is_none();
+    let allow_arrays = xlsx && cache != OpenCache::Invalid && !wb.calc.iterative && wb.write_reservation.is_none();
     let eligibility = cached_formulas(wb, if xlsx { 10_000 } else { 1 }, allow_arrays);
     wb.opening_recalc = false;
     if format == gridcraft_xlsx::Format::Ods || wb.write_reservation.is_some() {
         return (calc, false, Vec::new());
     }
     match eligibility {
+        // A valid preview can be displayed while a producer-requested full
+        // calculation runs. Never give the worker a reusable cache token.
+        Ok(_) if cache == OpenCache::Preview => {
+            wb.opening_recalc = true;
+            return (calc, false, Vec::new());
+        }
         Ok((count, missing)) if count < 10_000 && !missing.is_empty() => {
             status("Calculating missing results…");
             calc.rebuild(wb);
@@ -234,7 +249,7 @@ pub(super) fn prepare_open_calc(wb: &mut Workbook, format: gridcraft_xlsx::Forma
         }
         Ok((_, missing)) => {
             wb.opening_recalc = true;
-            return (calc, reusable && !wb.calc.iterative, missing);
+            return (calc, cache == OpenCache::Reuse && !wb.calc.iterative, missing);
         }
         Err(reason) => {
             status(reason);
@@ -270,7 +285,7 @@ impl Session {
         if job.cancel.load(Ordering::Relaxed) || !job.matches(&self.docs[i]) || self.in_group(job.uid) {
             return Ok(());
         }
-        let Some((wb, calc)) = job.handle.join().map_err(|_| {
+        let Some((mut wb, calc)) = job.handle.join().map_err(|_| {
             self.opening.failed.insert(job.uid, job.revision);
             EngineError::Other("Workbook recalculation failed. Save to retry.".into())
         })?
@@ -278,6 +293,7 @@ impl Session {
             return Ok(());
         };
         self.opening.failed.remove(&job.uid);
+        crate::cmd::controls::sync_linked_values(&mut wb);
         let d = &mut self.docs[i];
         let clean = !d.is_dirty();
         d.wb = Arc::new(wb);

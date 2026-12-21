@@ -90,11 +90,42 @@ pub(crate) struct SelectionPaintInput<'a> {
     pub(crate) cols: (u32, u32),
 }
 
+// Clip before generating dashes: a whole-column print area may span millions of
+// pixels. A pane boundary is never an edge of the saved area in its own right.
+fn print_edges(area: RangeRef, rect: Rect, rows: (u32, u32), cols: (u32, u32), clip: Rect) -> Vec<[egui::Pos2; 2]> {
+    if !rect.is_finite() || !rect.is_positive() || !clip.is_finite() {
+        return Vec::new();
+    }
+    // Leave the selection stroke and its resize handle unobstructed.
+    let rect = rect.shrink(3.0_f32.min(rect.width().min(rect.height()) * 0.25));
+    let visible = rect.intersect(clip);
+    if !visible.is_positive() {
+        return Vec::new();
+    }
+    let mut edges = Vec::with_capacity(4);
+    for (col, x) in [(area.start.col, rect.left()), (area.end.col, rect.right())] {
+        if (cols.0..=cols.1).contains(&col) && clip.x_range().contains(x) {
+            edges.push([pos2(x, visible.top()), pos2(x, visible.bottom())]);
+        }
+    }
+    for (row, y) in [(area.start.row, rect.top()), (area.end.row, rect.bottom())] {
+        if (rows.0..=rows.1).contains(&row) && clip.y_range().contains(y) {
+            edges.push([pos2(visible.left(), y), pos2(visible.right(), y)]);
+        }
+    }
+    edges
+}
+
 pub(crate) fn paint_selection(input: SelectionPaintInput<'_>) {
     let SelectionPaintInput { painter: p, geo, sheet: sh, selection: sel, outline, tokens: t, app, rows, cols } = input;
     // Fill all areas except the active cell.
     for rect in selection_fill_where(geo, sh, sel, outline, |r| range_in_pane(*r, rows, cols)) {
         p.rect_filled(rect, 0.0, t.sel_fill);
+    }
+    if let Some(area) = sh.print.print_area.filter(|a| range_in_pane(*a, rows, cols)) {
+        for edge in print_edges(area, geo.range_rect(sh, area), rows, cols, p.clip_rect()) {
+            p.extend(egui::Shape::dashed_line(&edge, Stroke::new(1.5, t.error_check_green), 6.0, 3.0));
+        }
     }
     let active_range = sh.merge_at(sel.active).unwrap_or_else(|| RangeRef::cell(sel.active));
     let active = active_rect(geo, sh, sel);
@@ -317,6 +348,18 @@ mod selection_fill_tests {
 #[cfg(test)]
 mod pane_tests {
     use super::*;
+
+    #[test]
+    fn print_outline_only_marks_true_edges_inside_the_current_pane() {
+        let area = rng(0, 0, 1_048_575, 5);
+        let rect = Rect::from_min_max(pos2(5., 5.), pos2(300., 20_000_000.));
+        let clip = Rect::from_min_max(pos2(0., 0.), pos2(400., 600.));
+        let edges = print_edges(area, rect, (20, 45), (2, 6), clip);
+        assert_eq!(edges.len(), 1);
+        let [a, b] = edges[0];
+        assert!(a.x == b.x && a.x > rect.center().x && clip.contains(a) && clip.contains(b));
+        assert!(print_edges(area, rect, (20, 45), (2, 4), clip).is_empty());
+    }
 
     fn rng(r0: u32, c0: u32, r1: u32, c1: u32) -> RangeRef {
         RangeRef::new(CellRef::new(r0, c0), CellRef::new(r1, c1))

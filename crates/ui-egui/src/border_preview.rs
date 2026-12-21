@@ -10,12 +10,13 @@ use crate::theme::{self, Tokens};
 /// A labelled menu button with a two-by-two diagram to distinguish inside edges
 /// from the selection outline. Labels stay available to accessibility tools.
 pub(crate) fn preset_button(ui: &mut Ui, label: &str, preset: &str) -> Response {
-    let response = ui.add(egui::Button::new("").frame(false).min_size(vec2(254.0, 26.0)));
+    let width = ui.painter().layout_no_wrap(label.to_owned(), theme::ui_font(12.5), Tokens::get(ui.ctx()).text).size().x;
+    let response = ui.add(egui::Button::new("").frame(false).min_size(vec2((width + 42.).max(200.), 22.0)));
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     let t = Tokens::get(ui.ctx());
-    let rect = Rect::from_center_size(pos2(response.rect.left() + 16.0, response.rect.center().y), vec2(20.0, 16.0));
+    let rect = Rect::from_center_size(pos2(response.rect.left() + 13.0, response.rect.center().y), vec2(17.0, 14.0));
     paint_preset_diagram(ui.painter(), rect, preset, t.text, t.text_disabled);
-    ui.painter().text(pos2(response.rect.left() + 36.0, response.rect.center().y), Align2::LEFT_CENTER, label, theme::ui_font(12.5), t.text);
+    ui.painter().text(pos2(response.rect.left() + 29.0, response.rect.center().y), Align2::LEFT_CENTER, label, theme::ui_font(12.5), t.text);
     response
 }
 

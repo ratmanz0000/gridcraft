@@ -278,6 +278,22 @@ fn select_current_array(s: &mut Session) -> Result<Json> {
     selection_set(s, &json!({"range": range.a1(), "active": active.a1()}))
 }
 
+/// Complement sorted hidden line numbers. Work is proportional to line metadata, not area.
+fn visible_intervals(first: u32, last: u32, hidden: impl Iterator<Item = u32>) -> Vec<(u32, u32)> {
+    let mut start = first;
+    let mut runs = Vec::new();
+    for line in hidden {
+        if start < line {
+            runs.push((start, line - 1));
+        }
+        start = line + 1;
+    }
+    if start <= last {
+        runs.push((start, last));
+    }
+    runs
+}
+
 pub(super) fn go_to_special(s: &mut Session, p: &Json) -> Result<Json> {
     let kind = str_param(p, "kind").unwrap_or("blanks");
     if kind == "currentArray" {
@@ -294,6 +310,35 @@ pub(super) fn go_to_special(s: &mut Session, p: &Json) -> Result<Json> {
     if kind == "currentRegion" {
         return select_region(s, &json!({}));
     }
+    if kind == "visible" {
+        let rows = visible_intervals(
+            scope.start.row,
+            scope.end.row,
+            sheet.rows.range(scope.start.row..=scope.end.row).filter_map(|(&i, info)| info.hidden.then_some(i)),
+        );
+        let cols = visible_intervals(
+            scope.start.col,
+            scope.end.col,
+            sheet.cols.range(scope.start.col..=scope.end.col).filter_map(|(&i, info)| info.hidden.then_some(i)),
+        );
+        let areas = rows.len().saturating_mul(cols.len());
+        // Alternating hidden columns and rows can form billions of isolated areas.
+        // Reject before touching the selection instead of returning a partial result.
+        if areas > 4_000_000 {
+            return Err(bad("edit.goToSpecial", "too many visible areas"));
+        }
+        let mut ranges = Vec::with_capacity(areas);
+        for (top, bottom) in rows {
+            for &(left, right) in &cols {
+                ranges.push(RangeRef::new(CellRef::new(top, left), CellRef::new(bottom, right)));
+            }
+        }
+        let active = ranges.first().ok_or_else(|| EngineError::Other("No cells were found.".into()))?.start;
+        let count: u64 = ranges.iter().map(|r| r.count()).sum();
+        let d = s.doc_mut()?;
+        d.selection = crate::Selection { active, anchor: active, ranges };
+        return Ok(json!({"selection": d.selection.a1(), "count": count}));
+    }
     let mut hits: Vec<CellRef> = Vec::new();
     if scope.count() > 4_000_000 {
         return Err(bad("edit.goToSpecial", "range too large"));
@@ -309,7 +354,6 @@ pub(super) fn go_to_special(s: &mut Session, p: &Json) -> Result<Json> {
             "errors" => v.is_error(),
             "numbers" => v.is_number(),
             "text" => v.is_text(),
-            "visible" => !sheet.is_row_hidden(c.row) && !sheet.is_col_hidden(c.col),
             "conditionalFormats" => sheet.cond_formats.iter().any(|cf| cf.ranges.iter().any(|r| r.contains(c))),
             "dataValidation" => sheet.validations.iter().any(|dv| dv.ranges.iter().any(|r| r.contains(c))),
             _ => return Err(bad("edit.goToSpecial", format!("unknown kind `{kind}`"))),

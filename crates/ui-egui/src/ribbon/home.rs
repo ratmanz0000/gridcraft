@@ -50,6 +50,8 @@ const ACCOUNTING_SYMBOLS: &[(&str, &str)] = &[
 ];
 
 fn border_menu(app: &mut SheetApp, ui: &mut Ui, prefix: &str) {
+    ui.spacing_mut().item_spacing.y = 1.;
+    ui.spacing_mut().interact_size.y = 22.;
     for (label, preset) in BORDER_MENU {
         let item = crate::border_preview::preset_button(ui, app.ui.language.tr(label), preset);
         if let Some(sequence) = keytip_table::item_letter_with(prefix, "home.borders", &json!({"preset": preset})) {
@@ -60,7 +62,7 @@ fn border_menu(app: &mut SheetApp, ui: &mut Ui, prefix: &str) {
         }
     }
     ui.separator();
-    let more = ui.button(app.ui.language.tr("More Borders…"));
+    let more = ui.add(egui::Button::new((crate::icons::button_icon(Icon::Format, 16.), app.ui.language.tr("More Borders…"))));
     if let Some(sequence) = keytip_table::item_letter(prefix, "dialog:formatCells") {
         keytip(app, ui, sequence, egui::pos2(more.rect.right() - 10.0, more.rect.center().y));
     }
@@ -126,13 +128,16 @@ fn paste_menu(app: &mut SheetApp, ui: &mut Ui) {
 }
 
 /// Draws the Home tab: clipboard/paste menu, font, alignment, number, style, cell and editing commands with keytips.
-pub(super) fn home(app: &mut SheetApp, ui: &mut Ui) {
+pub(super) fn home(app: &mut SheetApp, ui: &mut Ui, width: f32, density: u8) {
     let t = Tokens::get(ui.ctx());
     let st = active_style(app);
+    let compact = width < 1800. || density >= 1;
+    let short_alignment = width < 1320. || density >= 3;
+    let tight = width < 1580. || density >= 2;
     // Clipboard
     paste_menu(app, ui);
     ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing = vec2(2., 2.);
+        ui.spacing_mut().item_spacing = vec2(2., 1.);
         ui.horizontal(|ui| super::title_bar::file_actions(app, ui, 24.));
         ui.horizontal(|ui| super::title_bar::history_actions(app, ui, 24.));
         ui.horizontal(|ui| {
@@ -338,7 +343,9 @@ pub(super) fn home(app: &mut SheetApp, ui: &mut Ui) {
             if wrap.clicked() {
                 act(app, "home.wrapText", json!({}));
             }
-            ui.label(egui::RichText::new(app.ui.language.tr("Wrap Text")).font(theme::ui_font(12.5)));
+            if !short_alignment {
+                ui.label(egui::RichText::new(app.ui.language.tr("Wrap Text")).font(theme::ui_font(12.5)));
+            }
         });
         ui.horizontal(|ui| {
             for (icon, h, id, tip) in [
@@ -364,7 +371,7 @@ pub(super) fn home(app: &mut SheetApp, ui: &mut Ui) {
             if __k.clicked() {
                 act(app, "home.increaseIndent", json!({}));
             }
-            let (m, ma) = small_split_button(ui, Icon::Merge, "Merge & Center", "Merge & Center");
+            let (m, ma) = small_split_button(ui, Icon::Merge, if short_alignment { "" } else { "Merge & Center" }, "Merge & Center");
             control_keytip(app, ui, &ma, "home.mergeCenter");
             if m.clicked() {
                 act(app, "home.mergeCenter", json!({}));
@@ -423,15 +430,30 @@ pub(super) fn home(app: &mut SheetApp, ui: &mut Ui) {
     });
     sep(ui);
     // Styles
-    let cf = big_button(ui, Icon::CondFormat, "Conditional\nFormatting", "Conditional Formatting", true);
-    anchor_keytip(app, ui, &cf, &["home.conditionalFormat", "home.manageRules", "home.clearRules"]);
-    egui::Popup::menu(&cf).show(|ui| cf_menu(app, ui));
-    let ft = big_button(ui, Icon::FormatTable, "Format\nas Table", "Format as Table", true);
-    anchor_keytip(app, ui, &ft, &["table.style"]);
-    egui::Popup::menu(&ft).show(|ui| table_gallery(app, ui, "home.formatAsTable"));
-    let cs = big_button(ui, Icon::CellStyles, "Cell\nStyles", "Cell Styles", true);
-    anchor_keytip(app, ui, &cs, &["home.newCellStyle"]);
-    egui::Popup::menu(&cs).show(|ui| cell_style_gallery(app, ui));
+    let layout = if compact { egui::Layout::top_down(egui::Align::Min) } else { egui::Layout::left_to_right(egui::Align::Center) };
+    ui.scope_builder(egui::UiBuilder::new().layout(layout), |ui| {
+        let cf = if compact {
+            small_button(ui, Icon::CondFormat, if tight { "" } else { "Conditional Formatting" }, "Conditional Formatting", true)
+        } else {
+            big_button(ui, Icon::CondFormat, "Conditional\nFormatting", "Conditional Formatting", true)
+        };
+        anchor_keytip(app, ui, &cf, &["home.conditionalFormat", "home.manageRules", "home.clearRules"]);
+        egui::Popup::menu(&cf).show(|ui| cf_menu(app, ui));
+        let ft = if compact {
+            small_button(ui, Icon::FormatTable, if tight { "" } else { "Format as Table" }, "Format as Table", true)
+        } else {
+            big_button(ui, Icon::FormatTable, "Format\nas Table", "Format as Table", true)
+        };
+        anchor_keytip(app, ui, &ft, &["table.style"]);
+        egui::Popup::menu(&ft).show(|ui| table_gallery(app, ui, "home.formatAsTable"));
+        let cs = if compact {
+            small_button(ui, Icon::CellStyles, if tight { "" } else { "Cell Styles" }, "Cell Styles", true)
+        } else {
+            big_button(ui, Icon::CellStyles, "Cell\nStyles", "Cell Styles", true)
+        };
+        anchor_keytip(app, ui, &cs, &["home.newCellStyle"]);
+        egui::Popup::menu(&cs).show(|ui| cell_style_gallery(app, ui));
+    });
     sep(ui);
     // Cells
     ui.vertical(|ui| {
@@ -584,59 +606,70 @@ pub(super) fn home(app: &mut SheetApp, ui: &mut Ui) {
             );
         });
     });
-    let sf = big_button(ui, Icon::SortFilter, "Sort &\nFilter", "Sort & Filter", true);
-    for sequence in keytip_table::group_extension(
-        app.keytips.prefix().unwrap_or_default(),
-        &["data.sortAscending", "data.sortDescending", "dialog:sort", "data.filter", "data.clearFilter", "data.reapply"],
-    ) {
-        keytip(app, ui, sequence, sf.rect.center_bottom());
-    }
-    egui::Popup::menu(&sf).show(|ui| {
-        menu_items(
-            app,
-            ui,
-            &[
-                ("Sort A to Z", "data.sortAscending", json!({})),
-                ("Sort Z to A", "data.sortDescending", json!({})),
-                ("Custom Sort…", "dialog:sort", json!({})),
-                ("-", "", json!(null)),
-                ("Filter", "data.filter", json!({})),
-                ("Clear", "data.clearFilter", json!({})),
-                ("Reapply", "data.reapply", json!({})),
-            ],
-        );
-    });
-    let fs = big_button(ui, Icon::Find, "Find &\nSelect", "Find & Select", true);
-    for sequence in keytip_table::group_extension(
-        app.keytips.prefix().unwrap_or_default(),
-        &["dialog:find", "dialog:goTo", "dialog:goToSpecial", "edit.goToSpecial"],
-    ) {
-        keytip(app, ui, sequence, fs.rect.center_bottom());
-    }
-    egui::Popup::menu(&fs).show(|ui| {
-        menu_items(
-            app,
-            ui,
-            &[
-                ("Find…", "dialog:find", json!({})),
-                ("Replace…", "dialog:find", json!({"replace": true})),
-                ("Go To…", "dialog:goTo", json!({})),
-                ("Go To Special…", "dialog:goToSpecial", json!({})),
-                ("-", "", json!(null)),
-                ("Formulas", "edit.goToSpecial", json!({"kind": "formulas"})),
-                ("Notes", "edit.goToSpecial", json!({"kind": "notes"})),
-                ("Conditional Formatting", "edit.goToSpecial", json!({"kind": "conditionalFormats"})),
-                ("Constants", "edit.goToSpecial", json!({"kind": "constants"})),
-                ("Data Validation", "edit.goToSpecial", json!({"kind": "dataValidation"})),
-            ],
-        );
+    let layout = if compact { egui::Layout::top_down(egui::Align::Min) } else { egui::Layout::left_to_right(egui::Align::Center) };
+    ui.scope_builder(egui::UiBuilder::new().layout(layout), |ui| {
+        let sf = if compact {
+            small_button(ui, Icon::SortFilter, if tight { "" } else { "Sort & Filter" }, "Sort & Filter", true)
+        } else {
+            big_button(ui, Icon::SortFilter, "Sort &\nFilter", "Sort & Filter", true)
+        };
+        for sequence in keytip_table::group_extension(
+            app.keytips.prefix().unwrap_or_default(),
+            &["data.sortAscending", "data.sortDescending", "dialog:sort", "data.filter", "data.clearFilter", "data.reapply"],
+        ) {
+            keytip(app, ui, sequence, sf.rect.center_bottom());
+        }
+        egui::Popup::menu(&sf).show(|ui| {
+            menu_items(
+                app,
+                ui,
+                &[
+                    ("Sort A to Z", "data.sortAscending", json!({})),
+                    ("Sort Z to A", "data.sortDescending", json!({})),
+                    ("Custom Sort…", "dialog:sort", json!({})),
+                    ("-", "", json!(null)),
+                    ("Filter", "data.filter", json!({})),
+                    ("Clear", "data.clearFilter", json!({})),
+                    ("Reapply", "data.reapply", json!({})),
+                ],
+            );
+        });
+        let fs = if compact {
+            small_button(ui, Icon::Find, if tight { "" } else { "Find & Select" }, "Find & Select", true)
+        } else {
+            big_button(ui, Icon::Find, "Find &\nSelect", "Find & Select", true)
+        };
+        for sequence in keytip_table::group_extension(
+            app.keytips.prefix().unwrap_or_default(),
+            &["dialog:find", "dialog:goTo", "dialog:goToSpecial", "edit.goToSpecial"],
+        ) {
+            keytip(app, ui, sequence, fs.rect.center_bottom());
+        }
+        egui::Popup::menu(&fs).show(|ui| {
+            menu_items(
+                app,
+                ui,
+                &[
+                    ("Find…", "dialog:find", json!({})),
+                    ("Replace…", "dialog:find", json!({"replace": true})),
+                    ("Go To…", "dialog:goTo", json!({})),
+                    ("Go To Special…", "dialog:goToSpecial", json!({})),
+                    ("-", "", json!(null)),
+                    ("Formulas", "edit.goToSpecial", json!({"kind": "formulas"})),
+                    ("Notes", "edit.goToSpecial", json!({"kind": "notes"})),
+                    ("Conditional Formatting", "edit.goToSpecial", json!({"kind": "conditionalFormats"})),
+                    ("Constants", "edit.goToSpecial", json!({"kind": "constants"})),
+                    ("Data Validation", "edit.goToSpecial", json!({"kind": "dataValidation"})),
+                ],
+            );
+        });
     });
 }
 
 fn font_combo(app: &mut SheetApp, ui: &mut Ui, st: &Style) {
     let name = st.font.name.clone();
     // The trailing grow atom left-aligns the existing label inside the button.
-    let resp = ui.add_sized([150.0, 24.0], egui::Button::new(egui::RichText::new(&name).font(theme::ui_font(12.5))).right_text(()));
+    let resp = ui.add_sized([150.0, 24.0], egui::Button::new(egui::RichText::new(&name).font(theme::ui_font(12.5))).right_text(()).truncate());
     control_keytip(app, ui, &resp, "home.fontName");
     let forced = invoke(app, "home.fontName");
     let items: Vec<(&str, String)> = FONTS.iter().map(|f| (*f, f.to_string())).collect();
@@ -742,7 +775,7 @@ fn number_combo(app: &mut SheetApp, ui: &mut Ui, st: &Style) {
     let current = format!("{kind:?}");
     let lang = app.ui.language;
     let sample = app.session.active().and_then(|d| d.wb.active().map(|sh| sh.value(d.selection.active))).unwrap_or_default();
-    let resp = ui.add_sized([150.0, 24.0], egui::Button::new(egui::RichText::new(lang.tr(&current)).font(theme::ui_font(12.5))));
+    let resp = ui.add_sized([150.0, 24.0], egui::Button::new(egui::RichText::new(lang.tr(&current)).font(theme::ui_font(12.5))).truncate());
     control_keytip(app, ui, &resp, "home.numberFormat");
     let forced = invoke(app, "home.numberFormat");
     let names = ["General", "Number", "Currency", "Accounting", "Short Date", "Long Date", "Time", "Percentage", "Fraction", "Scientific", "Text"];
@@ -767,25 +800,36 @@ fn number_combo(app: &mut SheetApp, ui: &mut Ui, st: &Style) {
     }
 }
 
+fn cf_swatch(colors: &[&'static str]) -> egui::Atom<'static> {
+    let colors: Vec<_> = colors.iter().filter_map(|c| egui::Color32::from_hex(c).ok()).collect();
+    egui::Atom::paint(vec2(22., 16.), move |ui, args| {
+        let rect = args.rect.shrink2(vec2(0., 2.));
+        let w = rect.width() / colors.len().max(1) as f32;
+        for (i, &color) in colors.iter().enumerate() {
+            ui.painter().rect_filled(egui::Rect::from_min_size(rect.min + vec2(i as f32 * w, 0.), vec2(w, rect.height())), 0., color);
+        }
+    })
+}
+
 fn cf_menu(app: &mut SheetApp, ui: &mut Ui) {
     let lang = app.ui.language;
-    ui.menu_button("Highlight Cells Rules", |ui| {
+    ui.menu_button((crate::icons::button_icon(Icon::CondFormat, 16.), lang.tr("Highlight Cells Rules")), |ui| {
         for (label, op) in [("Greater Than…", "greater"), ("Less Than…", "less"), ("Between…", "between"), ("Equal To…", "equal")] {
-            if ui.button(label).clicked() {
-                app.open_dialog("cfQuick", json!({"type": "cellIs", "operator": op, "title": label}));
+            if ui.button((crate::icons::button_icon(Icon::CondFormat, 16.), lang.tr(label))).clicked() {
+                app.open_dialog("cfQuick", json!({"type": "cellIs", "operator": op, "title": lang.tr(label)}));
             }
         }
-        if ui.button("Text that Contains…").clicked() {
-            app.open_dialog("cfQuick", json!({"type": "containsText", "title": "Text that Contains"}));
+        if ui.button((crate::icons::button_icon(Icon::TextBox, 16.), lang.tr("Text that Contains…"))).clicked() {
+            app.open_dialog("cfQuick", json!({"type": "containsText", "title": lang.tr("Text that Contains")}));
         }
-        if ui.button("A Date Occurring…").clicked() {
-            app.open_dialog("cfQuick", json!({"type": "timePeriod", "title": "A Date Occurring"}));
+        if ui.button((crate::icons::button_icon(Icon::Sheet, 16.), lang.tr("A Date Occurring…"))).clicked() {
+            app.open_dialog("cfQuick", json!({"type": "timePeriod", "title": lang.tr("A Date Occurring")}));
         }
-        if ui.button("Duplicate Values…").clicked() {
+        if ui.button((crate::icons::button_icon(Icon::Duplicates, 16.), lang.tr("Duplicate Values…"))).clicked() {
             act(app, "home.conditionalFormat", json!({"rule": {"type": "duplicate"}}));
         }
     });
-    ui.menu_button("Top/Bottom Rules", |ui| {
+    ui.menu_button((crate::icons::button_icon(Icon::ChartLine, 16.), lang.tr("Top/Bottom Rules")), |ui| {
         menu_items(
             app,
             ui,
@@ -799,16 +843,16 @@ fn cf_menu(app: &mut SheetApp, ui: &mut Ui) {
             ],
         );
     });
-    ui.menu_button("Data Bars", |ui| {
+    ui.menu_button((crate::icons::button_icon(Icon::ChartBar, 16.), lang.tr("Data Bars")), |ui| {
         for (label, c) in
             [("Blue", "#638EC6"), ("Green", "#63BE7B"), ("Red", "#F8696B"), ("Orange", "#FFB628"), ("Light Blue", "#008AEF"), ("Purple", "#D6007B")]
         {
-            if ui.button(label).clicked() {
+            if ui.button((cf_swatch(&[c]), lang.tr(label))).clicked() {
                 act(app, "home.conditionalFormat", json!({"rule": {"type": "dataBar", "color": c}}));
             }
         }
     });
-    ui.menu_button("Color Scales", |ui| {
+    ui.menu_button((crate::icons::button_icon(Icon::Theme, 16.), lang.tr("Color Scales")), |ui| {
         for (label, cols) in [
             ("Green - Yellow - Red", vec!["#63BE7B", "#FFEB84", "#F8696B"]),
             ("Red - Yellow - Green", vec!["#F8696B", "#FFEB84", "#63BE7B"]),
@@ -817,16 +861,16 @@ fn cf_menu(app: &mut SheetApp, ui: &mut Ui) {
             ("White - Green", vec!["#FCFCFF", "#63BE7B"]),
             ("White - Red", vec!["#FCFCFF", "#F8696B"]),
         ] {
-            if ui.button(label).clicked() {
+            if ui.button((cf_swatch(&cols), lang.tr(label))).clicked() {
                 act(app, "home.conditionalFormat", json!({"rule": {"type": "colorScale", "colors": cols}}));
             }
         }
         ui.separator();
-        if ui.button(lang.tr("More Rules…")).clicked() {
+        if ui.button((crate::icons::button_icon(Icon::Settings, 16.), lang.tr("More Rules…"))).clicked() {
             app.open_dialog("newFormattingRule", json!({"style": "3color"}));
         }
     });
-    ui.menu_button("Icon Sets", |ui| {
+    ui.menu_button((crate::icons::button_icon(Icon::Validation, 16.), lang.tr("Icon Sets")), |ui| {
         for (label, set) in [
             ("3 Arrows", "3Arrows"),
             ("3 Traffic Lights", "3TrafficLights1"),
@@ -835,16 +879,31 @@ fn cf_menu(app: &mut SheetApp, ui: &mut Ui) {
             ("5 Arrows", "5Arrows"),
             ("5 Quarters", "5Quarters"),
         ] {
-            if ui.button(label).clicked() {
+            if ui
+                .button((
+                    crate::icons::button_icon(
+                        match set {
+                            "3Symbols" => Icon::Check,
+                            "4Rating" => Icon::ChartBar,
+                            "5Quarters" => Icon::ChartPie,
+                            "3TrafficLights1" => Icon::CondFormat,
+                            _ => Icon::ChevronUp,
+                        },
+                        16.,
+                    ),
+                    lang.tr(label),
+                ))
+                .clicked()
+            {
                 act(app, "home.conditionalFormat", json!({"rule": {"type": "iconSet", "set": set}}));
             }
         }
     });
     ui.separator();
-    if ui.button("New Rule…").clicked() {
+    if ui.button((crate::icons::button_icon(Icon::Plus, 16.), lang.tr("New Rule…"))).clicked() {
         app.open_dialog("newFormattingRule", json!({}));
     }
-    ui.menu_button("Clear Rules", |ui| {
+    ui.menu_button((crate::icons::button_icon(Icon::Eraser, 16.), lang.tr("Clear Rules")), |ui| {
         menu_items(
             app,
             ui,
@@ -854,7 +913,7 @@ fn cf_menu(app: &mut SheetApp, ui: &mut Ui) {
             ],
         );
     });
-    if ui.button("Manage Rules…").clicked() {
+    if ui.button((crate::icons::button_icon(Icon::Settings, 16.), lang.tr("Manage Rules…"))).clicked() {
         app.open_dialog("manageRules", json!({}));
     }
 }
@@ -922,7 +981,7 @@ mod cf_menu_tests {
         app.run("app.language.set", serde_json::json!({"language": "es"})).unwrap();
         let mut h = egui_kittest::Harness::builder().with_size(vec2(900.0, 800.0)).build_ui_state(|ui, app: &mut SheetApp| cf_menu(app, ui), app);
         h.run_steps(2);
-        h.get_by_label("Color Scales").click();
+        h.get_by_label(crate::i18n::Language::Es.tr("Color Scales")).click();
         h.run_steps(2);
         let more = crate::i18n::Language::Es.tr("More Rules…");
         assert_ne!(more, "More Rules…");

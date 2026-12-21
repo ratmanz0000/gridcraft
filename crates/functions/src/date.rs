@@ -513,8 +513,88 @@ fn yearfrac(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
     num_val(yearfrac_core(sys, s, e, basis)?)
 }
 
+fn date_parts(a: &[Arg], c: &dyn Ctx) -> R<DateTime> {
+    let sys = c.date_system();
+    dt(sys, serial_arg(a, 0, sys)?)
+}
+
+fn daysinmonth(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
+    let d = date_parts(a, c)?;
+    num_val(f64::from(days_in_month(d.year, d.month)))
+}
+fn daysinyear(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
+    num_val(if is_leap(date_parts(a, c)?.year) { 366. } else { 365. })
+}
+fn isleapyear(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
+    Ok(Value::Bool(is_leap(date_parts(a, c)?.year)))
+}
+fn weeksinyear(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
+    let y = date_parts(a, c)?.year;
+    let sys = c.date_system();
+    // December 28 always lies in the last ISO week of its own year.
+    num_val(isoweek(sys, ymd_serial(sys, i64::from(y), 12, 28)?)? as f64)
+}
+fn interval(a: &[Arg], c: &dyn Ctx) -> R<(i64, i64, bool)> {
+    let sys = c.date_system();
+    let start = day_arg(a, 0, sys)?;
+    let end = day_arg(a, 1, sys)?;
+    let mode = num(a, 2)?;
+    if start > end || !(mode == 0. || mode == 1.) {
+        return Err(CellError::Num);
+    }
+    Ok((start, end, mode == 1.))
+}
+fn weeks(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
+    let (start, end, calendar) = interval(a, c)?;
+    let offset = if calendar { ((weekday0(c.date_system(), start) + 6) % 7) as i64 } else { 0 };
+    num_val(((end - start + offset) / 7) as f64)
+}
+fn months(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
+    let (start, end, calendar) = interval(a, c)?;
+    let d = dt(c.date_system(), start as f64)?;
+    let e = dt(c.date_system(), end as f64)?;
+    let count = (e.year - d.year) * 12 + e.month as i32 - d.month as i32 - i32::from(!calendar && e.day < d.day);
+    num_val(f64::from(count))
+}
+fn years(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
+    let (start, end, calendar) = interval(a, c)?;
+    let d = dt(c.date_system(), start as f64)?;
+    let e = dt(c.date_system(), end as f64)?;
+    num_val(f64::from(e.year - d.year - i32::from(!calendar && (e.month, e.day) < (d.month, d.day))))
+}
+fn eastersunday(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
+    let y = match to_int(num(a, 0)?)? {
+        y @ 0..=29 => 2000 + y,
+        y @ 30..=99 => 1900 + y,
+        y @ 1583..=9956 => y,
+        _ => return Err(CellError::Num),
+    };
+    // Gregorian computus (Meeus/Jones/Butcher).
+    let golden = y % 19;
+    let century = y / 100;
+    let rem = y % 100;
+    let epact = (19 * golden + century - century / 4 - (century - (century + 8) / 25 + 1) / 3 + 15) % 30;
+    let shift = (32 + 2 * (century % 4) + 2 * (rem / 4) - epact - rem % 4) % 7;
+    let day = epact + shift - 7 * ((golden + 11 * epact + 22 * shift) / 451) + 114;
+    // DATE remaps years below 1900. Use a signed offset from a known modern date instead.
+    let days = gridcraft_core::date::days_from_civil(y as i32, (day / 31) as u32, (day % 31 + 1) as u32);
+    let mut serial = ymd_serial(c.date_system(), 1970, 1, 1)? + days;
+    if c.date_system() == DateSystem::D1900 && y < 1900 {
+        serial -= 1;
+    }
+    num_val(serial as f64)
+}
+
 pub(crate) fn specs() -> Vec<FnSpec> {
     vec![
+        f!("DAYSINMONTH", 1, 1, DateTime, S, "DAYSINMONTH(date)", "Counts days in the month containing the date.", daysinmonth),
+        f!("DAYSINYEAR", 1, 1, DateTime, S, "DAYSINYEAR(date)", "Counts days in the year containing the date.", daysinyear),
+        f!("ISLEAPYEAR", 1, 1, DateTime, S, "ISLEAPYEAR(date)", "Tests whether the date falls in a leap year.", isleapyear),
+        f!("WEEKSINYEAR", 1, 1, DateTime, S, "WEEKSINYEAR(date)", "Counts ISO weeks in the year containing the date.", weeksinyear),
+        f!("MONTHS", 3, 3, DateTime, S, "MONTHS(start_date, end_date, type)", "Counts complete months (0) or calendar months crossed (1).", months),
+        f!("WEEKS", 3, 3, DateTime, S, "WEEKS(start_date, end_date, type)", "Counts complete weeks (0) or calendar weeks crossed (1).", weeks),
+        f!("YEARS", 3, 3, DateTime, S, "YEARS(start_date, end_date, type)", "Counts complete years (0) or calendar years crossed (1).", years),
+        f!("EASTERSUNDAY", 1, 1, DateTime, S, "EASTERSUNDAY(year)", "Returns the date of Gregorian Easter Sunday.", eastersunday),
         f!("DATE", 3, 3, DateTime, S, "DATE(year, month, day)", "Builds a date serial number from a year, month and day.", date),
         f!("TIME", 3, 3, DateTime, S, "TIME(hour, minute, second)", "Builds a time (a fraction of a day) from hours, minutes and seconds.", time),
         f!("YEAR", 1, 1, DateTime, S, "YEAR(serial_number)", "Returns the year of a date.", year),

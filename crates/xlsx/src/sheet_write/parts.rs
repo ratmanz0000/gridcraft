@@ -80,6 +80,18 @@ pub(super) fn autofilter_xml(range: RangeRef, criteria: &[(u32, FilterCriterion)
                 }
                 s.push_str("</filters>");
             }
+            FilterCriterion::Conditions { rules, and } => {
+                let _ = write!(s, "<customFilters and=\"{}\">", u8::from(*and));
+                for (op, v) in rules.iter().take(2) {
+                    let _ = write!(s, "<customFilter{} val=\"{}\"/>", filter_operator(op), esc_attr(v));
+                }
+                s.push_str("</customFilters>");
+                let _ = write!(s, "<extLst><ext uri=\"{GC_FILTER_EXT_URI}\" xmlns:gc=\"{GC_FILTER_NS}\"><gc:conditions>");
+                for (op, v) in rules.iter().skip(2) {
+                    let _ = write!(s, "<gc:rule{} val=\"{}\"/>", filter_operator(op), esc_attr(v));
+                }
+                s.push_str("</gc:conditions></ext></extLst>");
+            }
             FilterCriterion::Custom { a, b, and } => {
                 let _ = write!(s, "<customFilters{}>", if *and { " and=\"1\"" } else { "" });
                 for (op, v) in std::iter::once(a).chain(b.iter()) {

@@ -109,11 +109,11 @@ fn open(s: &mut Session, p: &Json) -> Result<Json> {
         && let Some(path) = str_param(p, "path")
     {
         let _ = gridcraft_model::PIVOT_INDEXER.set(crate::pivot::index_cells);
-        let (mut wb, warnings, reusable) = crate::io::staged_workbook(&name, &bytes, format, |_| {})?;
+        let (mut wb, warnings, cache) = crate::io::staged_workbook(&name, &bytes, format, |_| {})?;
         wb.region = s.region();
         wb.source_dir = crate::io::source_dir(path);
         wb.source_path = crate::io::source_path(path);
-        let (calc, cached, repair) = crate::opening::prepare_open_calc(&mut wb, format, reusable, |_| {});
+        let (calc, cached, repair) = crate::opening::prepare_open_calc(&mut wb, format, cache, |_| {});
         let prepared = wb.write_reservation.is_none().then_some(calc);
         let result = attach_open(s, p, name, format, wb, warnings, prepared)?;
         if cached {
@@ -197,6 +197,10 @@ fn attach_open(
     } else {
         DocState::new(wb, path, title, crate::Trust::FromFile)
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        doc.interactive_calc = s.opening.interactive;
+    }
     if read_only {
         doc.read_only_source = str_param(p, "path").map(str::to_string);
     }

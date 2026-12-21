@@ -328,12 +328,20 @@ fn read_xlsx(name: &str, bytes: &[u8], keep_arrays: bool) -> Result<(Workbook, g
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpenCache {
+    Reuse,
+    Preview,
+    Invalid,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn staged_workbook(
     name: &str,
     bytes: &[u8],
     format: gridcraft_xlsx::Format,
     status: impl Fn(&'static str),
-) -> Result<(Workbook, Vec<String>, bool)> {
+) -> Result<(Workbook, Vec<String>, OpenCache)> {
     use gridcraft_xlsx::Format;
     let (wb, report) = match format {
         Format::Xlsx => read_xlsx(name, bytes, true)?,
@@ -350,7 +358,14 @@ pub(crate) fn staged_workbook(
     let (mut wb, warnings) = prepare_import(wb, report.warnings);
     status("Fitting row heights…");
     fit_imported_rows(&mut wb);
-    Ok((wb, warnings, !report.needs_calculation))
+    let cache = if report.suspect_array_cache {
+        OpenCache::Invalid
+    } else if report.needs_calculation {
+        OpenCache::Preview
+    } else {
+        OpenCache::Reuse
+    };
+    Ok((wb, warnings, cache))
 }
 
 fn read_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook, Vec<String>)> {

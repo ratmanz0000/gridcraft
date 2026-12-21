@@ -568,7 +568,8 @@ impl Sheet {
     /// sheet AutoFilter while it has criteria, or a hidden data row of a filtered table.
     /// Other hidden rows were hidden by hand.
     pub fn is_row_filtered(&self, row: u32) -> bool {
-        self.is_row_hidden(row) && self.filter_row_spans().iter().any(|&(first, last)| row >= first && row <= last)
+        self.rows.get(&row).is_some_and(|info| info.hidden && info.filter_hidden != Some(false))
+            && self.filter_row_spans().iter().any(|&(first, last)| row >= first && row <= last)
     }
     /// The row spans (first, last) an applied filter can hide: the data rows of the sheet
     /// AutoFilter while it has criteria, and of each filtered table.

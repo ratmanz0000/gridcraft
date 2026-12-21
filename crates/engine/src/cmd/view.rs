@@ -143,7 +143,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Print Titles",
             ["Page Layout", "Page Setup"],
             None,
-            "{rows?: \"1:1\", cols?: \"A:A\"}",
+            "{rows?: \"1:1\", cols?: \"A:A\", dialog?: bool}",
             has_doc,
             print_titles
         ),
@@ -517,6 +517,10 @@ fn print_area(s: &mut Session, p: &Json) -> Result<Json> {
 }
 
 fn print_titles(s: &mut Session, p: &Json) -> Result<Json> {
+    if bool_param(p, "dialog").unwrap_or(false) {
+        s.ui_requests.push(crate::UiRequest::Dialog("printTitles".into(), json!({})));
+        return Ok(Json::Null);
+    }
     // An absent key leaves that axis alone, and an empty or null value clears it — the same
     // reading `pageLayout.pageSetup` gives `titleRows`/`titleCols`. Assigning `None` for a
     // key that was never sent used to wipe the other axis.

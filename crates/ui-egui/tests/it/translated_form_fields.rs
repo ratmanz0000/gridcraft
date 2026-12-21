@@ -12,7 +12,7 @@ fn harness() -> egui_kittest::Harness<'static, SheetApp> {
 
 #[test]
 fn form_fields_are_translated() {
-    for (dialog, labels) in [("pageSetup", ["Left margin (in):", "Footer (in):"]), ("insertPaste", ["Shift cells right", "Shift cells down"])] {
+    for (dialog, labels) in [("pageSetup", ["Left margin (mm):", "Footer (mm):"]), ("insertPaste", ["Shift cells right", "Shift cells down"])] {
         let mut h = harness();
         h.state_mut().run("app.language.set", json!({"language": "pt"})).unwrap();
         h.state_mut().open_dialog(dialog, json!({}));

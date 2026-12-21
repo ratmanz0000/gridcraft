@@ -234,7 +234,17 @@ pub(super) fn select_row(s: &mut Session, _: &Json) -> Result<Json> {
     let d = s.doc_mut()?;
     let r = d.selection.current();
     let active = d.selection.active;
-    d.selection = crate::Selection { active, anchor: CellRef::new(r.start.row, 0), ranges: vec![RangeRef::rows(r.start.row, r.end.row)] };
+    let mut ranges: Vec<_> = d.selection.ranges.iter().map(|a| RangeRef::rows(a.start.row, a.end.row)).collect();
+    ranges.sort_unstable_by_key(|a| a.start.row);
+    ranges.dedup_by(|next, previous| {
+        if next.start.row <= previous.end.row + 1 {
+            previous.end.row = previous.end.row.max(next.end.row);
+            true
+        } else {
+            false
+        }
+    });
+    d.selection = crate::Selection { active, anchor: CellRef::new(r.start.row, 0), ranges };
     Ok(json!({"selection": d.selection.a1()}))
 }
 

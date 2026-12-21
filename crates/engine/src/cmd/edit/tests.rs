@@ -1,6 +1,46 @@
 use super::*;
 
 #[test]
+fn visible_filter_keeps_every_disjoint_row_and_column_when_copied() {
+    let mut s = Session::new();
+    s.new_workbook();
+    let mut values = vec![json!(["flag", "index", "double"])];
+    for i in 1..=4002 {
+        values.push(json!([i % 2, i, i * 2]));
+    }
+    s.execute("range.setValues", json!({"range":"A1","values":values})).unwrap();
+    s.execute("data.filter", json!({"range":"A1:C4003"})).unwrap();
+    s.execute("data.filterBy", json!({"column":"A","values":["0"]})).unwrap();
+    s.execute("selection.set", json!({"range":"B2:C4003"})).unwrap();
+    let selected = s.execute("edit.goToSpecial", json!({"kind":"visible"})).unwrap();
+    assert_eq!(selected["count"], 4002);
+    let copy = s.execute("edit.copy", json!({})).unwrap();
+    let expected: Vec<_> = (1..=2001).map(|i| format!("{}\t{}", i * 2, i * 4)).collect();
+    assert_eq!(copy["text"].as_str().unwrap().lines().collect::<Vec<_>>(), expected);
+    s.execute("selection.row", json!({})).unwrap();
+    let areas = &s.doc().unwrap().selection.ranges;
+    assert_eq!(areas.len(), 2001);
+    assert!(areas.iter().enumerate().all(|(i, r)| r.is_full_rows() && r.start.row as usize == (i + 1) * 2 && r.height() == 1));
+}
+
+#[test]
+fn visible_filter_packs_rows_and_columns_and_supports_large_rectangles() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range":"A1","values":[[1,2,3],[4,5,6],[7,8,9]]})).unwrap();
+    s.execute("home.hideRows", json!({"rows":"2:2"})).unwrap();
+    s.execute("home.hideColumns", json!({"cols":"B:B"})).unwrap();
+    s.execute("selection.set", json!({"range":"A1:C3"})).unwrap();
+    s.execute("edit.goToSpecial", json!({"kind":"visible"})).unwrap();
+    let copy = s.execute("edit.copy", json!({})).unwrap();
+    assert_eq!(copy["text"].as_str().unwrap().lines().collect::<Vec<_>>(), ["1\t3", "7\t9"]);
+    s.execute("selection.set", json!({"range":"A1:I500000"})).unwrap();
+    let selected = s.execute("edit.goToSpecial", json!({"kind":"visible"})).unwrap();
+    assert_eq!(selected["count"], 499999 * 8);
+    assert_eq!(s.doc().unwrap().selection.ranges.len(), 4);
+}
+
+#[test]
 fn go_to_special_filters_constants_and_formulas_by_value_type() {
     let mut s = Session::new();
     s.new_workbook();

@@ -24,7 +24,7 @@ fn sheet_lines(app: &mut SheetApp, wb: &Workbook, si: usize) -> Option<super::ge
     {
         return Some(lines.clone());
     }
-    let lines = super::geo::SheetLines::of(sheet);
+    let lines = switch_sheet_cache(&mut app.grid.recent_lines, app.grid.lines.take(), sheet).unwrap_or_else(|| super::geo::SheetLines::of(sheet));
     app.grid.lines = Some((Arc::downgrade(sheet), lines.clone()));
     Some(lines)
 }
@@ -34,11 +34,31 @@ fn is_sheet(built_from: &std::sync::Weak<Sheet>, wb: &Workbook, si: usize) -> bo
     wb.sheets.get(si).is_some_and(|s| built_from.upgrade().is_some_and(|b| Arc::ptr_eq(&b, s)))
 }
 
+/// Keep three additional sheets without holding a workbook or a deleted sheet alive.
+fn switch_sheet_cache<T>(
+    recent: &mut Vec<(std::sync::Weak<Sheet>, T)>,
+    previous: Option<(std::sync::Weak<Sheet>, T)>,
+    current: &Arc<Sheet>,
+) -> Option<T> {
+    let target = Arc::downgrade(current);
+    recent.retain(|(key, _)| key.strong_count() != 0);
+    let hit = recent.iter().position(|(key, _)| key.ptr_eq(&target)).map(|index| recent.remove(index).1);
+    if let Some((key, value)) = previous
+        && key.strong_count() != 0
+    {
+        if recent.len() >= 3 {
+            recent.remove(0);
+        }
+        recent.push((key, value));
+    }
+    hit
+}
+
 /// The conditional formatting cache kept for sheet `si` while it is unchanged, else a new one.
 fn kept_cf(app: &mut SheetApp, wb: &Workbook, si: usize) -> CfCache {
     match app.grid.cf.take() {
         Some((built_from, cf)) if is_sheet(&built_from, wb, si) => cf,
-        _ => CfCache::new(),
+        previous => wb.sheets.get(si).and_then(|s| switch_sheet_cache(&mut app.grid.recent_cf, previous, s)).unwrap_or_else(CfCache::new),
     }
 }
 

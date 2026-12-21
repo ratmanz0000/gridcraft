@@ -193,6 +193,10 @@ pub enum Mode {
 #[derive(Clone, Debug)]
 pub struct DocState {
     #[cfg(not(target_arch = "wasm32"))]
+    interactive_calc: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    defer_structure: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     open_cache: std::sync::Weak<Workbook>,
     #[cfg(not(target_arch = "wasm32"))]
     open_edits: Vec<gridcraft_calc::Key>,
@@ -392,6 +396,10 @@ impl DocState {
             sel.expand_merges(sh);
         }
         DocState {
+            #[cfg(not(target_arch = "wasm32"))]
+            interactive_calc: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            defer_structure: false,
             #[cfg(not(target_arch = "wasm32"))]
             open_cache: std::sync::Weak::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1084,7 +1092,26 @@ impl Session {
         if spec.journal {
             self.journal_nesting = self.journal_nesting.saturating_add(1);
         }
+        // Only a standalone UI layout command may return with pending results.
+        // Nested commands, scripts and groups can consume the values immediately.
+        #[cfg(not(target_arch = "wasm32"))]
+        let deferred = if self.depth == 1 && matches!(id,
+            "home.insertSheet" | "home.deleteSheet" | "sheet.move" | "sheet.rename"
+            | "home.insertRows" | "home.deleteRows" | "home.insertColumns" | "home.deleteColumns"
+            | "sheet.moveColumns" | "home.insertCells" | "home.deleteCells"
+        ) && self.active().is_some_and(|d| d.interactive_calc && !self.in_group(d.uid)) {
+            self.doc_mut().ok().map(|d| {
+                d.defer_structure = true;
+                d.uid
+            })
+        } else {
+            None
+        };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, &params)));
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(uid) = deferred && let Some(d) = self.docs.iter_mut().find(|d| d.uid == uid) {
+            d.defer_structure = false;
+        }
         self.depth = self.depth.saturating_sub(1);
         if spec.journal {
             self.journal_nesting = self.journal_nesting.saturating_sub(1);

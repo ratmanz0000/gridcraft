@@ -883,6 +883,12 @@ pub fn ribbon_tab(app: &mut SheetApp, ui: &mut egui::Ui) {
     let (footer, kind) = (e.footer, e.kind);
     let (sheet_name, file) =
         app.session.active().map(|d| (d.wb.sheet(e.sheet).map(|s| s.name.clone()).unwrap_or_default(), d.display_title())).unwrap_or_default();
+    if big_button(ui, Icon::Normal, "Back to Sheet", "Save header and footer edits and return to Normal view", false).clicked() {
+        commit(app);
+        app.run_or_alert("view.normal", json!({}));
+        return;
+    }
+    sep(ui);
     // Header & Footer presets (shown with sample values, as the result will read).
     for (label, part) in [("Header", false), ("Footer", true)] {
         let r = big_button(ui, if part { Icon::Footer } else { Icon::Header }, label, label, true);

@@ -57,6 +57,12 @@ pub enum Icon {
     IndentInc,
     Wrap,
     Merge,
+    MergeRows,
+    MergeCells,
+    Unmerge,
+    FitPage,
+    FitColumns,
+    FitRows,
     Currency,
     Percent,
     Comma,
@@ -103,6 +109,7 @@ pub enum Icon {
     Find,
     Undo,
     Redo,
+    Refresh,
     Save,
     Home,
     More,
@@ -452,6 +459,38 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, c: Color32, pal: &Palette) {
             ));
             g.poly(&[(9.0, 12.0), (11.5, 10.5), (11.5, 13.5)], blue);
             g.stroke(&[(2.0, 12.0), (7.0, 12.0)], c);
+        }
+        Icon::MergeRows | Icon::MergeCells | Icon::Unmerge => {
+            g.rect(1.5, 2.5, 13., 11., None, Some(c));
+            if icon != Icon::MergeCells {
+                g.line(&[(1.5, 8.), (14.5, 8.)], c, 1.);
+            }
+            if icon == Icon::Unmerge {
+                g.line(&[(8., 2.5), (8., 13.5)], blue, 1.6);
+            } else if icon == Icon::MergeRows {
+                for y in [5.25, 10.75] {
+                    g.line(&[(4., y), (12., y)], blue, 1.6);
+                }
+            } else {
+                g.rect(4., 5., 8., 6., Some(blue), None);
+            }
+        }
+        Icon::FitPage | Icon::FitColumns | Icon::FitRows => {
+            g.rect(2., 1., 12., 14., None, Some(c));
+            if icon != Icon::FitRows {
+                g.line(&[(4., 8.), (12., 8.)], blue, 1.3);
+                for x in [4., 12.] {
+                    let tail = if x < 8. { 6. } else { 10. };
+                    g.line(&[(tail, 6.), (x, 8.), (tail, 10.)], blue, 1.3);
+                }
+            }
+            if icon != Icon::FitColumns {
+                g.line(&[(8., 3.), (8., 13.)], blue, 1.3);
+                for y in [3., 13.] {
+                    let tail = if y < 8. { 5. } else { 11. };
+                    g.line(&[(6., tail), (8., y), (10., tail)], blue, 1.3);
+                }
+            }
         }
         Icon::Merge => {
             g.rect(1.5, 3.5, 13.0, 9.0, None, Some(c));
@@ -855,9 +894,21 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, c: Color32, pal: &Palette) {
             g.line(&[(8.0, 10.0), (8.0, 2.5)], c, 1.2);
             g.line(&[(5.5, 5.0), (8.0, 2.5), (10.5, 5.0)], c, 1.2);
         }
+        Icon::Refresh => {
+            let arc = std::array::from_fn::<_, 25, _>(|i| {
+                let a = (25.0 + 290.0 * i as f32 / 24.0).to_radians();
+                (8.0 + 5.8 * a.cos(), 8.0 + 5.8 * a.sin())
+            });
+            g.line(&arc, c, 1.6);
+            g.line(&[(12.6, 0.8), (12.6, 4.4), (9.0, 4.4)], c, 1.6);
+        }
         Icon::Settings => {
+            for i in 0..8 {
+                let (y, x) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+                g.line(&[(8.0 + x * 5., 8.0 + y * 5.), (8.0 + x * 6.8, 8.0 + y * 6.8)], c, 2.2);
+            }
             g.circle(8.0, 8.0, 5.0, None, Some(c));
-            g.circle(8.0, 8.0, 2.0, Some(c), None);
+            g.circle(8.0, 8.0, 2.0, None, Some(c));
         }
         Icon::Appearance => {
             g.circle(8.0, 8.0, 5.5, None, Some(c));
@@ -1058,6 +1109,7 @@ pub const LIBRARY: &[(&str, Icon)] = &[
     ("pen", Icon::Pen),
     ("share", Icon::Share),
     ("settings", Icon::Settings),
+    ("refresh", Icon::Refresh),
     ("home", Icon::Home),
     ("save", Icon::Save),
     ("theme", Icon::Theme),

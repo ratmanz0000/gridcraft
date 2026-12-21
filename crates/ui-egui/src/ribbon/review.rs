@@ -66,7 +66,13 @@ pub(super) fn review(app: &mut SheetApp, ui: &mut Ui) {
     });
     sep(ui);
     let protected = app.active_sheet_protected();
-    let __k = big_button(ui, Icon::Lock, if protected { "Unprotect\nSheet" } else { "Protect\nSheet" }, "Protect Sheet", false);
+    let __k = big_button(
+        ui,
+        Icon::Lock,
+        if protected { "Unprotect\nSheet" } else { "Protect\nSheet" },
+        if protected { "Unprotect Sheet" } else { "Protect Sheet" },
+        false,
+    );
     control_keytip(app, ui, &__k, "dialog:protectSheet");
     if __k.clicked() {
         app.open_dialog("protectSheet", json!({}));

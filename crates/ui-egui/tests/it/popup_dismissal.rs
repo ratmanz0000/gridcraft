@@ -104,7 +104,7 @@ fn filter_closes_when_clicking_another_table_or_sheet() {
     for sheet in [false, true] {
         let mut h = harness();
         open(&mut h, Menu::Filter);
-        let outside = if sheet { pos2(44.0, h.state().grid.rect.unwrap().bottom() + 16.0) } else { cell_pos(&h, "H2") };
+        let outside = if sheet { h.get_by_label("Next sheet").rect().center() } else { cell_pos(&h, "H2") };
         click(&mut h, outside, PointerButton::Primary);
         assert!(!is_open(&h, Menu::Filter), "filter stayed open after switching table/sheet");
         if sheet {
@@ -119,7 +119,7 @@ fn filter_closes_when_clicking_another_table_or_sheet() {
 fn popup_actions_still_execute_and_filter_checkboxes_stay_open() {
     let mut h = harness();
     open(&mut h, Menu::Header);
-    h.get_by_label("Copy").click();
+    h.get_all_by_label("Copy").find(|n| n.rect().center().y > h.state().grid.rect.unwrap().top()).unwrap().click();
     h.run_steps(2);
     assert!(!is_open(&h, Menu::Header));
     assert!(h.state().session.clipboard.is_some());

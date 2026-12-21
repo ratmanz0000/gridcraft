@@ -66,10 +66,19 @@ pub(super) fn page_layout(app: &mut SheetApp, ui: &mut Ui) {
     let pa = big_button(ui, Icon::PrintArea, "Print\nArea", "Print Area", true);
     anchor_keytip(app, ui, &pa, &["pageLayout.printArea"]);
     egui::Popup::menu(&pa).show(|ui| {
+        let Some(doc) = app.session.active() else { return };
+        let Some(range) = doc.selection.ranges.first().map(|r| r.a1()) else { return };
+        if let Some(area) = doc.wb.active().and_then(|sh| sh.print.print_area) {
+            ui.label(format!("{} · {}", app.ui.language.tr("Print Area"), area.a1()));
+            ui.separator();
+        }
         menu_items(
             app,
             ui,
-            &[("Set Print Area", "pageLayout.printArea", json!({})), ("Clear Print Area", "pageLayout.printArea", json!({"clear": true}))],
+            &[
+                ("Set Print Area", "pageLayout.printArea", json!({"range":range})),
+                ("Clear Print Area", "pageLayout.printArea", json!({"clear": true})),
+            ],
         );
     });
     let br = big_button(ui, Icon::PageBreak, "Breaks", "Page Breaks", true);
@@ -90,7 +99,7 @@ pub(super) fn page_layout(app: &mut SheetApp, ui: &mut Ui) {
     let __k = big_button(ui, Icon::Sheet, "Print\nTitles", "Print Titles", false);
     control_keytip(app, ui, &__k, "pageLayout.printTitles");
     if __k.clicked() {
-        app.open_dialog("pageSetup", json!({"tab": "Sheet"}));
+        act(app, "pageLayout.printTitles", json!({"dialog":true}));
     }
     sep(ui);
     let sh = app

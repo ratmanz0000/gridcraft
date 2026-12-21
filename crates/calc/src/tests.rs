@@ -62,6 +62,30 @@ fn full_recalc_differences(t: &T) -> Vec<String> {
 }
 
 #[test]
+fn formula_compatibility_keeps_style_local_and_blocks_external_calls() {
+    let mut t = T::new();
+    let mut style = gridcraft_model::style::Style::default();
+    style.font.bold = true;
+    t.wb.cell_styles.push(("Highlight".into(), style));
+    t.set("A1", "=1+2+CURRENT()");
+    t.set("A2", "=FORMULA(A1)");
+    t.set("A3", "=ERRORTYPE(1/0)");
+    t.set("A4", "=7+STYLE(\"Highlight\")");
+    t.set("A5", "=DDE(\"unavailable\",\"file\",\"item\")");
+    t.set("A6", "=\"abc\"&CURRENT()");
+    t.calc.recalc_all(&mut t.wb);
+    assert_eq!(t.num("A1"), 6.);
+    assert_eq!(t.get("A2"), Value::text("=1+2+CURRENT()"));
+    assert_eq!(t.num("A3"), 532.);
+    assert_eq!(t.num("A4"), 7.);
+    assert_eq!(t.get("A5"), Value::Error(CellError::Blocked));
+    assert_eq!(t.get("A6"), Value::text("abcabc"));
+    let sheet = t.wb.sheet(0).unwrap();
+    assert!(t.wb.styles.get(sheet.style_id(c("A4"))).font.bold);
+    assert!(!t.wb.styles.get(sheet.style_id(c("A1"))).font.bold);
+}
+
+#[test]
 fn shared_lookup_table_tracks_key_result_and_spill_changes() {
     let mut t = T::new();
     for (at, input) in [("A1", "7"), ("A2", "7"), ("B1", "13"), ("B2", "23"), ("C1", "31"), ("C2", "41")] {

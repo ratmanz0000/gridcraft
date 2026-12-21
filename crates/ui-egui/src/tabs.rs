@@ -76,8 +76,8 @@ fn request_reveal(ui: &Ui) {
     ui.ctx().data_mut(|data| data.insert_temp(id, true));
 }
 
-/// The New sheet (+) button and the gap before it.
-const NEW_SHEET_WIDTH: f32 = 32.0;
+/// Space reserved after the tab viewport for Next, the gap and New sheet.
+const NEW_SHEET_WIDTH: f32 = 24.0 + 32.0;
 /// The handle between the tabs and the horizontal scrollbar.
 const SPLIT_WIDTH: f32 = 8.0;
 /// The narrowest the scrollbar track gets when the handle is dragged to the right.
@@ -195,14 +195,25 @@ pub fn sheet_tabs(app: &mut SheetApp, ui: &mut Ui) {
     if !view.show_sheet_tabs && !view.show_horizontal_scroll {
         return;
     }
-    egui::Panel::bottom("sheet_tabs").exact_size(32.0).frame(egui::Frame::NONE.fill(t.tab_bar)).show(ui, |ui| {
+    egui::Panel::bottom("sheet_tabs").exact_size(27.0).frame(egui::Frame::NONE.fill(t.tab_bar)).show(ui, |ui| {
         let rect = ui.max_rect();
         ui.painter().line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, t.ribbon_border));
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.add_space(8.0);
             if view.show_sheet_tabs {
-                if crate::widgets::icon_button(ui, Icon::Left, t.text_dim, app.ui.language.tr("Previous sheet"), vec2(24.0, 24.0)).clicked() {
+                let all = crate::widgets::icon_button(ui, Icon::SheetList, t.text_dim, app.ui.language.tr("All sheets"), vec2(24.0, 24.0));
+                all.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, app.ui.language.tr("All sheets")));
+                let items = app.session.active().map(|d| navigator_items(&d.wb.sheets)).unwrap_or_default();
+                let active = app.session.active().map(|d| d.wb.active_sheet().to_string()).unwrap_or_default();
+                let rows: Vec<(&str, String)> = items.iter().map(|(i, name)| (i.as_str(), name.clone())).collect();
+                if let crate::ribbon::ComboResult::Picked(i) = crate::ribbon::editable_combo(ui, &all, "sheet_navigator", &active, &rows, false)
+                    && let Ok(i) = i.parse::<usize>()
+                {
+                    activate_sheet(app, i);
+                }
+                ui.add_space(3.0);
+                if crate::widgets::icon_button(ui, Icon::Left, t.text_dim, app.ui.language.tr("Previous sheet"), vec2(24.0, 24.0)).accessible_name(app.ui.language.tr("Previous sheet")).clicked() {
                     // Ctrl-click jumps to the first visible sheet, like Excel's tab scroll buttons.
                     let edge =
                         if ui.input(|i| i.modifiers.command) { app.session.active().and_then(|d| edge_sheet(&d.wb.sheets, false)) } else { None };
@@ -214,29 +225,6 @@ pub fn sheet_tabs(app: &mut SheetApp, ui: &mut Ui) {
                         None => app.run_or_alert("sheet.previous", json!({})),
                     }
                 }
-                if crate::widgets::icon_button(ui, Icon::Right, t.text_dim, app.ui.language.tr("Next sheet"), vec2(24.0, 24.0)).clicked() {
-                    // Ctrl-click jumps to the last visible sheet.
-                    let edge =
-                        if ui.input(|i| i.modifiers.command) { app.session.active().and_then(|d| edge_sheet(&d.wb.sheets, true)) } else { None };
-                    match edge {
-                        Some(i) => {
-                            activate_sheet(app, i);
-                            request_reveal(ui);
-                        }
-                        None => app.run_or_alert("sheet.next", json!({})),
-                    }
-                }
-                let all = crate::widgets::icon_button(ui, Icon::SheetList, t.text_dim, app.ui.language.tr("All sheets"), vec2(24.0, 24.0));
-                all.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, app.ui.language.tr("All sheets")));
-                let items = app.session.active().map(|d| navigator_items(&d.wb.sheets)).unwrap_or_default();
-                let active = app.session.active().map(|d| d.wb.active_sheet().to_string()).unwrap_or_default();
-                let rows: Vec<(&str, String)> = items.iter().map(|(i, name)| (i.as_str(), name.clone())).collect();
-                if let crate::ribbon::ComboResult::Picked(i) = crate::ribbon::editable_combo(ui, &all, "sheet_navigator", &active, &rows, false)
-                    && let Ok(i) = i.parse::<usize>()
-                {
-                    activate_sheet(app, i);
-                }
-                ui.add_space(8.0);
             }
             let Some(d) = app.session.active() else { return };
             let (bar_left, bar_width) = (ui.cursor().left(), ui.available_width());
@@ -261,7 +249,7 @@ pub fn sheet_tabs(app: &mut SheetApp, ui: &mut Ui) {
                 // Without the scroll bar the tabs have the whole bar.
                 _ if !view.show_horizontal_scroll => (bar_width - NEW_SHEET_WIDTH).max(0.0),
                 Some(share) => (bar_width * share - NEW_SHEET_WIDTH).max(0.0),
-                None => (bar_width * 0.6).max(100.0),
+                None => (bar_width * 0.6 - NEW_SHEET_WIDTH).max(72.0),
             };
             // Reveal the selected sheet after navigation or layout changes, but
             // allow browsing other tabs without snapping back on every frame.
@@ -276,7 +264,7 @@ pub fn sheet_tabs(app: &mut SheetApp, ui: &mut Ui) {
                 changed | data.remove_temp::<bool>(request_id).unwrap_or(false)
             });
             if view.show_sheet_tabs {
-                ui.allocate_ui_with_layout(vec2(tabs_width, 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.allocate_ui_with_layout(vec2(tabs_width, 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     // Translate vertical wheel movement into horizontal
                     // worksheet-tab scrolling.
                     let wheel_scroll = if ui.rect_contains_pointer(ui.max_rect()) {
@@ -303,8 +291,8 @@ pub fn sheet_tabs(app: &mut SheetApp, ui: &mut Ui) {
                                     let renaming = app.grid.renaming_tab == Some(i);
                                     let font = if active { theme::ui_bold(13.0) } else { theme::ui_font(13.0) };
                                     let tw = ui.painter().layout_no_wrap(name.clone(), font.clone(), t.text).size().x;
-                                    let w = (tw + 32.0).max(72.0);
-                                    let (r, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click_and_drag());
+                                    let w = (tw + 24.0).max(60.0);
+                                    let (r, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click_and_drag());
                                     if active && reveal_active {
                                         resp.scroll_to_me(None);
                                     }
@@ -413,14 +401,25 @@ pub fn sheet_tabs(app: &mut SheetApp, ui: &mut Ui) {
                                         {
                                             app.open_dialog("protectSheet", json!({}));
                                         }
-                                        if ui.button(app.ui.language.tr("Select All Sheets")).clicked() {
-                                            ui.close();
-                                        }
+                                        ui.add_enabled(false, egui::Button::new(app.ui.language.tr("Select All Sheets")))
+                                            .on_disabled_hover_text(app.ui.language.tr("Selecting multiple sheets is not supported yet."));
                                     });
                                 }
                             });
                         });
                 });
+                if crate::widgets::icon_button(ui, Icon::Right, t.text_dim, app.ui.language.tr("Next sheet"), vec2(24.0, 24.0)).accessible_name(app.ui.language.tr("Next sheet")).clicked() {
+                    // Ctrl-click jumps to the last visible sheet.
+                    let edge =
+                        if ui.input(|i| i.modifiers.command) { app.session.active().and_then(|d| edge_sheet(&d.wb.sheets, true)) } else { None };
+                    match edge {
+                        Some(i) => {
+                            activate_sheet(app, i);
+                            request_reveal(ui);
+                        }
+                        None => app.run_or_alert("sheet.next", json!({})),
+                    }
+                }
                 ui.add_space(6.0);
                 if crate::widgets::icon_button(ui, Icon::Plus, t.text_dim, app.ui.language.tr("New sheet (⇧F11)"), vec2(26.0, 26.0)).clicked() {
                     app.run_or_alert("home.insertSheet", json!({}));
@@ -470,7 +469,7 @@ fn fitting_statistics(widths: &[f32], room: f32, gap: f32) -> usize {
 /// Draws status mode/messages, zoom controls/view-mode buttons and selection statistics.
 pub fn status_bar(app: &mut SheetApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
-    egui::Panel::bottom("status_bar").exact_size(26.0).frame(egui::Frame::NONE.fill(t.status_bar).inner_margin(egui::Margin::symmetric(12, 0))).show(
+    egui::Panel::bottom("status_bar").exact_size(22.0).frame(egui::Frame::NONE.fill(t.status_bar).inner_margin(egui::Margin::symmetric(12, 0))).show(
         ui,
         |ui| {
             // A right-click anywhere on the status bar opens the statistics menu, the text included, so its labels are not

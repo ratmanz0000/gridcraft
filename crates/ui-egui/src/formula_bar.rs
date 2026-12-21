@@ -771,13 +771,27 @@ pub fn editor_widget(app: &mut SheetApp, ui: &mut egui::Ui, id: egui::Id, font: 
         ed.point_anchor = None;
         // Typing ends the pointing: the next arrow starts again from the edited cell, as in Excel.
         ed.point_cell = None;
-        let names: Vec<String> = function_names()
-            .iter()
-            .map(|name| {
-                app.session.active().map(|d| crate::formula_locale::completion_name(name, ed.locale, &d.wb, ed.sheet)).unwrap_or(name).to_string()
-            })
-            .collect();
-        ed.update_autocomplete(&names);
+        let (locale, sheet) = (ed.locale, ed.sheet);
+        ed.complete_with(|prefix| {
+            let doc = app.session.active();
+            function_index()
+                .names
+                .iter()
+                .filter_map(|name| {
+                    let alias = locale.function_name(name);
+                    if !alias.starts_with(prefix) && !name.starts_with(prefix) {
+                        return None;
+                    }
+                    let shown = if alias == name {
+                        name.as_str()
+                    } else {
+                        doc.map_or(name.as_str(), |d| crate::formula_locale::completion_name(name, locale, &d.wb, sheet))
+                    };
+                    shown.starts_with(prefix).then(|| shown.to_owned())
+                })
+                .take(12)
+                .collect()
+        });
         app.session.mode = if ed.can_point() {
             gridcraft_engine::Mode::Point
         } else if ed.enter_mode {
@@ -1105,27 +1119,38 @@ fn cycle_anchor(ed: &mut crate::editor::EditState) {
     }
 }
 
-fn function_names() -> Vec<String> {
-    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    NAMES
-        .get_or_init(|| gridcraft_engine::cmd::formulas::function_list().iter().filter_map(|f| f["name"].as_str().map(str::to_string)).collect())
-        .clone()
+struct FunctionIndex {
+    names: Vec<String>,
+    help: std::collections::HashMap<String, (String, String)>,
 }
 
-fn function_info(name: &str) -> Option<serde_json::Value> {
-    static LIST: std::sync::OnceLock<Vec<serde_json::Value>> = std::sync::OnceLock::new();
-    LIST.get_or_init(gridcraft_engine::cmd::formulas::function_list)
-        .iter()
-        .find(|f| f["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))
-        .cloned()
+fn function_index() -> &'static FunctionIndex {
+    static INDEX: std::sync::OnceLock<FunctionIndex> = std::sync::OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut names = Vec::new();
+        let mut help = std::collections::HashMap::new();
+        for f in gridcraft_engine::cmd::formulas::function_list() {
+            let Some(name) = f["name"].as_str() else { continue };
+            names.push(name.to_owned());
+            help.entry(name.to_ascii_uppercase()).or_insert_with(|| {
+                (f["signature"].as_str().unwrap_or_default().to_owned(), f["description"].as_str().unwrap_or_default().to_owned())
+            });
+        }
+        FunctionIndex { names, help }
+    })
+}
+
+fn function_info(name: &str) -> Option<&'static (String, String)> {
+    let help = &function_index().help;
+    help.get(name).or_else(|| help.get(&name.to_ascii_uppercase()))
 }
 
 pub fn function_signature(name: &str) -> Option<String> {
-    function_info(name).and_then(|f| f["signature"].as_str().map(str::to_string))
+    function_info(name).map(|f| f.0.clone())
 }
 
 pub fn function_description(name: &str) -> Option<String> {
-    function_info(name).and_then(|f| f["description"].as_str().map(str::to_string))
+    function_info(name).map(|f| f.1.clone())
 }
 
 #[cfg(test)]

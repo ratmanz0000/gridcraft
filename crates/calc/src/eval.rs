@@ -322,6 +322,8 @@ pub struct Evaluator<'h> {
     depth: usize,
     /// Mark unavailable inputs before ordinary error handling so a formula can catch them.
     track_unavailable: bool,
+    current_operand: Option<Value>,
+    pub(crate) requested_style: Option<usize>,
     /// LAMBDA calls in progress.
     calls: usize,
     /// `stack_position()` at the outermost `eval`.
@@ -401,6 +403,8 @@ impl Ctx for FnCtx<'_, '_> {
             env,
             depth: self.ev.depth,
             track_unavailable: false,
+            current_operand: None,
+            requested_style: None,
             calls: self.ev.calls,
             stack_top: self.ev.stack_top,
             fuel: self.ev.fuel,
@@ -446,6 +450,8 @@ impl<'h> Evaluator<'h> {
             env: Vec::new(),
             depth: 0,
             track_unavailable: false,
+            current_operand: None,
+            requested_style: None,
             calls: 0,
             stack_top: 0,
             fuel: LAMBDA_FUEL,
@@ -499,6 +505,13 @@ impl<'h> Evaluator<'h> {
         self.deref(ev)
     }
 
+    fn right_operand(&mut self, left: &Value, right: &Expr) -> Value {
+        let previous = self.current_operand.replace(left.scalar());
+        let result = self.value(right);
+        self.current_operand = previous;
+        result
+    }
+
     /// Evaluates the root of a formula. Excel snaps a near-cancelling add or subtract to exactly 0
     /// only here (and in the last addition of a `SUM`), never inside parentheses, unary signs,
     /// `IF` branches or an inner step: `=A1-B1` is 0 over two numbers one ulp apart, `=(A1-B1)` is not.
@@ -511,7 +524,7 @@ impl<'h> Evaluator<'h> {
                     return Value::Error(x);
                 }
                 let x = self.value(a);
-                let y = self.value(b);
+                let y = self.right_operand(&x, b);
                 self.depth -= 1;
                 let sys = self.host.workbook().date_system;
                 zip2(&x, &y, |l, r| binary_scalar_snapped(*op, l, r, sys))
@@ -972,7 +985,7 @@ impl<'h> Evaluator<'h> {
                 }
                 let mut acc = self.value(left);
                 while let Some((o, r)) = rest.pop() {
-                    let y = self.value(r);
+                    let y = self.right_operand(&acc, r);
                     acc = binary_values(o, &acc, &y, self.host.workbook().date_system);
                 }
                 Ev::V(acc)

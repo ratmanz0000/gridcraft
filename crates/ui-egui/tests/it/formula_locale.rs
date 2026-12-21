@@ -78,6 +78,22 @@ fn localized_argument_hints_ignore_decimal_commas_arrays_and_nested_calls() {
 }
 
 #[test]
+fn russian_lookup_completion_and_argument_hint_share_the_same_name() {
+    let mut app = app();
+    app.run("app.language.set", json!({"language":"ru"})).unwrap();
+    let mut h = crate::common::harness_with(crate::common::builder().with_size(egui::vec2(1200., 800.)), app, 4);
+    h.state_mut().begin_edit(Some("=в".into()), true);
+    h.run_steps(3);
+    h.input_mut().events.push(egui::Event::Text("п".into()));
+    h.run_steps(3);
+    let ed = h.state_mut().editor.as_mut().unwrap();
+    ed.ac_index = ed.autocomplete.iter().position(|name| name == "ВПР").unwrap();
+    assert!(ed.accept_autocomplete());
+    assert_eq!(ed.text, "=ВПР(");
+    assert_eq!(ed.current_function(), Some(("ВПР".into(), 0)));
+}
+
+#[test]
 /// Spanish autocomplete offers `SUMA` instead of `SUM`; accepting it inserts `=SUMA(`, and English switches back.
 fn localized_autocomplete_is_rendered_and_inserts_the_selected_name() {
     let mut app = app();

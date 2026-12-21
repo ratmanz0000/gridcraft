@@ -244,13 +244,15 @@ pub struct Stats {
 pub fn stats(sheet: &Sheet, ranges: &[RangeRef]) -> Stats {
     let mut s = Stats { min: f64::INFINITY, max: f64::NEG_INFINITY, ..Default::default() };
     let mut seen = std::collections::HashSet::new();
+    let used = sheet.used_range();
+    let dedup = !sheet.spill.is_empty() || ranges.windows(2).any(|w| w[0].end.row >= w[1].start.row);
     for r in ranges {
-        let r = match sheet.used_range().and_then(|u| r.intersection(&u)) {
+        let r = match used.and_then(|u| r.intersection(&u)) {
             Some(x) => x,
             None => continue,
         };
         let mut visit = |c: CellRef, v: &Value| {
-            if !seen.insert(c) || sheet.is_row_hidden(c.row) {
+            if (dedup && !seen.insert(c)) || sheet.is_row_hidden(c.row) {
                 return;
             }
             if v.is_empty() {

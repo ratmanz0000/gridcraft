@@ -666,8 +666,48 @@ fn seriessum(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
 // ---------------------------------------------------------------------------------------------
 // Registry
 
+fn rawsubtract(a: &[Arg], _: &mut dyn Ctx) -> R<Value> {
+    let mut result = num(a, 0)?;
+    for i in 1..a.len() {
+        result -= num(a, i)?;
+    }
+    num_val(result)
+}
+fn color(a: &[Arg], _: &mut dyn Ctx) -> R<Value> {
+    let mut bytes = [0u8; 4];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        let channel = opt_num(a, i, 0.)?;
+        if !(0.0..=255.0).contains(&channel) {
+            return Err(CellError::Num);
+        }
+        *byte = channel as u8;
+    }
+    let [r, g, b, alpha] = bytes;
+    num_val(f64::from(u32::from_be_bytes([alpha, r, g, b])))
+}
+
 pub(crate) fn specs() -> Vec<FnSpec> {
     vec![
+        f!(
+            "RAWSUBTRACT",
+            2,
+            VAR,
+            MathTrig,
+            S,
+            "RAWSUBTRACT(number1, number2, ...)",
+            "Subtracts successive numbers without decimal rounding.",
+            rawsubtract
+        ),
+        f!(
+            "COLOR",
+            3,
+            4,
+            MathTrig,
+            S,
+            "COLOR(red, green, blue, [alpha])",
+            "Packs red, green, blue and optional alpha channels into a number.",
+            color
+        ),
         f!("SUM", 1, VAR, MathTrig, A, "SUM(number1, [number2], ...)", "Adds all the numbers in the arguments.", sum),
         f!(
             "PERCENTOF",

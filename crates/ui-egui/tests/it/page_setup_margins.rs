@@ -19,8 +19,23 @@ fn app_with_custom_margins() -> SheetApp {
 }
 
 #[test]
+fn page_setup_accepts_decimal_comma_millimetres_without_rewriting_other_margins() {
+    use egui_kittest::kittest::Queryable as _;
+
+    let mut h = crate::common::harness_with(crate::common::builder().with_size(egui::vec2(1100., 800.)), app_with_custom_margins(), 4);
+    h.state_mut().open_dialog("pageSetup", json!({}));
+    h.run_steps(4);
+    assert!(h.query_all_by_label("Left margin (mm):").next().is_some());
+    h.input_mut().events.push(egui::Event::Text("12,7".into()));
+    h.run_steps(2);
+    h.get_by_label("   OK   ").click();
+    h.run_steps(3);
+    assert_eq!(margins(h.state()), [0.5, 2.5, 3.0, 0.25, 0.1, 0.2]);
+}
+
+#[test]
 fn page_setup_ok_without_edits_keeps_custom_margins() {
-    // Custom Margins / File > Page Setup open it bare; Print Titles opens it on the Sheet tab.
+    // A legacy Sheet tab hint must not change the saved margins either.
     for params in [json!({}), json!({"tab": "Sheet"})] {
         let mut app = app_with_custom_margins();
         app.open_dialog("pageSetup", params);

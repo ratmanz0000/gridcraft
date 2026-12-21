@@ -435,7 +435,7 @@ fn has_formula(h: &Harness, a1: &str) -> bool {
     h.state().session.active().and_then(|d| d.wb.active().and_then(|s| s.cell(at)).map(|c| c.formula.is_some())).unwrap_or(false)
 }
 
-/// Close the "Nothing to paste." alert so the ribbon takes clicks again.
+/// Clear the notification before checking the next paste.
 fn dismiss(h: &mut Harness) {
     h.state_mut().message = None;
     h.state_mut().toast = None;
@@ -445,6 +445,20 @@ fn dismiss(h: &mut Harness) {
 fn click_paste(h: &mut Harness) {
     h.get_by_role_and_label(Role::Button, "Paste").click();
     h.run_steps(2);
+}
+
+#[test]
+fn empty_clipboard_preserves_cells_and_leaves_the_ribbon_available() {
+    let (clipboard, services) = system_clipboard("");
+    let mut h = harness(services);
+    click_paste(&mut h);
+    assert!(h.state().message.is_none() && h.state().toast.is_some());
+    h.state_mut().paste_external(String::new());
+    assert!(h.state().message.is_none());
+    assert_eq!(value_at(&h, "A1"), Some(Value::from("Name")));
+    clipboard.borrow_mut().0 = "Updated".into();
+    click_paste(&mut h);
+    assert_eq!(value_at(&h, "A1"), Some(Value::from("Updated")));
 }
 
 #[test]

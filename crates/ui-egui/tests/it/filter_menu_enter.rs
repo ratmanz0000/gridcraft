@@ -47,6 +47,46 @@ fn active(h: &Harness) -> String {
 }
 
 #[test]
+fn enter_in_same_frame_as_last_character_uses_the_new_query() {
+    let mut h = filter_menu_open();
+    h.input_mut().events.push(Event::Text("Banana".into()));
+    key(&mut h, Key::Enter, Modifiers::NONE);
+    assert_eq!(hidden(&h), [true, false, true]);
+    assert!(h.state().grid.filter_menu.is_none());
+    assert_eq!(active(&h), "A1");
+}
+
+#[test]
+fn enter_applies_a_condition_without_a_second_click() {
+    let mut h = filter_menu_open();
+    h.get_by_label("Conditions").click();
+    h.run_steps(3);
+    h.get_by_label("Condition value 1").click();
+    h.run_steps(2);
+    h.input_mut().events.push(Event::Text("Cherry".into()));
+    key(&mut h, Key::Enter, Modifiers::NONE);
+    assert_eq!(hidden(&h), [true, true, false]);
+    assert!(h.state().grid.filter_menu.is_none());
+    assert_eq!(active(&h), "A1");
+}
+
+#[test]
+fn empty_russian_filter_still_offers_conditions() {
+    let mut h = filter_menu_open();
+    key(&mut h, Key::Escape, Modifiers::NONE);
+    h.state_mut().run("app.language.set", json!({"language":"ru"})).unwrap();
+    h.state_mut().session.execute("range.setValues", json!({"range":"A2","values":[[null],[null],[null]]})).unwrap();
+    h.state_mut().session.execute("selection.set", json!({"cell":"A1"})).unwrap();
+    h.run_steps(3);
+    key(&mut h, Key::ArrowDown, Modifiers::ALT);
+    h.get_by_label("Условия").click();
+    h.run_steps(3);
+    h.get_by_label("+ Добавить условие").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Значение 3").is_some());
+}
+
+#[test]
 fn enter_in_the_search_box_applies_the_filter() {
     let mut h = filter_menu_open();
     h.input_mut().events.push(Event::Text("an".into()));

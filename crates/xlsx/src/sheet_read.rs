@@ -367,6 +367,7 @@ pub(crate) fn read_sheet(
         cx.warn(w);
     }
     if st.keep_array_cache && !st.dynamic.is_empty() && (st.suspect_cache || st.dynamic_checks > MAX_DYNAMIC_CHECKS) {
+        cx.report.suspect_array_cache = true;
         cx.report.needs_calculation = true;
     }
     settle_python_spills_past_budget(&st, &mut sheet);

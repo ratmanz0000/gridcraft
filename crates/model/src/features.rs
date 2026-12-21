@@ -1464,6 +1464,11 @@ pub enum FilterCriterion {
         b: Option<(String, String)>,
         and: bool,
     },
+    /// Longer lists use a GridCraft extension alongside the standard comparison pair.
+    Conditions {
+        rules: Vec<(String, String)>,
+        and: bool,
+    },
     Top10 {
         bottom: bool,
         percent: bool,

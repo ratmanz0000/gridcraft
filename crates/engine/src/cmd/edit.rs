@@ -184,9 +184,6 @@ fn coalesce(cells: &[CellRef]) -> Vec<RangeRef> {
         }
         out.push(RangeRef::cell(c));
     }
-    if out.len() > 2000 {
-        out.truncate(2000);
-    }
     out
 }
 
@@ -261,7 +258,10 @@ fn filtered_rows(sh: &gridcraft_model::Sheet, range: RangeRef) -> std::collectio
         return Default::default();
     }
     let filtered = |row: u32| spans.iter().any(|&(first, last)| row >= first && row <= last);
-    sh.rows.range(range.start.row..=range.end.row).filter(|(r, info)| info.hidden && filtered(**r)).map(|(r, _)| *r).collect()
+    sh.rows.range(range.start.row..=range.end.row)
+        .filter(|(r, info)| info.hidden && info.filter_hidden != Some(false) && filtered(**r))
+        .map(|(r, _)| *r)
+        .collect()
 }
 
 /// The Clear commands (Delete is Clear Contents). As in Excel, the rows an applied filter hides

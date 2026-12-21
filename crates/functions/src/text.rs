@@ -987,8 +987,58 @@ fn regexreplace(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
     check_len(out)
 }
 
+fn rot13(a: &[Arg], _: &mut dyn Ctx) -> R<Value> {
+    check_len(
+        text(a, 0)?
+            .chars()
+            .map(|ch| match ch {
+                'a'..='m' | 'A'..='M' => char::from(ch as u8 + 13),
+                'n'..='z' | 'N'..='Z' => char::from(ch as u8 - 13),
+                _ => ch,
+            })
+            .collect(),
+    )
+}
+fn calc_regex(a: &[Arg], c: &mut dyn Ctx) -> R<Value> {
+    let occurrence = if !has(a, 3) {
+        1
+    } else if text(a, 3)? == "g" {
+        0
+    } else {
+        let n = int(a, 3)?;
+        if n < 1 {
+            return Err(CellError::Value);
+        }
+        n
+    };
+    if !has(a, 2) {
+        if occurrence == 0 {
+            return Err(CellError::Value);
+        }
+        let source = text(a, 0)?;
+        let re = build_regex(&text(a, 1)?, false)?;
+        let nth = usize::try_from(occurrence - 1).map_err(|_| CellError::NA)?;
+        return re.find_iter(&source).nth(nth).map(|m| Value::from(m.as_str())).ok_or(CellError::NA);
+    }
+    let mut args = a.to_vec();
+    args.truncate(3);
+    args.push(Arg::val(Value::Number(occurrence as f64)));
+    regexreplace(&args, c)
+}
+
 pub(crate) fn specs() -> Vec<FnSpec> {
     vec![
+        f!("ROT13", 1, 1, Text, S, "ROT13(text)", "Rotates Latin letters by thirteen positions.", rot13),
+        f!(
+            "REGEX",
+            2,
+            4,
+            Text,
+            S,
+            "REGEX(text, pattern, [replacement], [flags_or_occurrence])",
+            "Extracts or replaces a match, or replaces all matches with the g flag.",
+            calc_regex
+        ),
         f!("CONCATENATE", 1, VAR, Text, S, "CONCATENATE(text1, [text2], ...)", "Joins several text values into one.", concatenate),
         f!("CONCAT", 1, VAR, Text, A, "CONCAT(text1, [text2], ...)", "Joins text from values and every cell of ranges, without a separator.", concat),
         f!(

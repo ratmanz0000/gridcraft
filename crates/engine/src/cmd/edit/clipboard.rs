@@ -42,6 +42,7 @@ fn copy_impl(s: &mut Session, p: &Json, cut: bool) -> Result<Json> {
         let visible = if hidden.is_empty() { Vec::new() } else { visible_row_runs(range, &hidden) };
         let any_visible = !visible.is_empty();
         let packed = match visible.as_slice() {
+            [] if !hidden.is_empty() => return Err(EngineError::Other("The selection has no visible rows to copy.".into())),
             [] => (d.wb.clone(), range, Vec::new()),
             [only] => (d.wb.clone(), *only, Vec::new()),
             _ => {
@@ -119,7 +120,36 @@ fn pack_validations(src: &gridcraft_model::Sheet, sorted: &[RangeRef], shifts: &
     packed_rules
 }
 
-/// Excel copies a multi-area selection only when the areas line up: all cover the same rows (they
+/// A visible-only selection split along both axes is a Cartesian product.
+/// Verify it before packing, so a missing block never pulls in unselected cells.
+fn slide_grid(wb: &gridcraft_model::Workbook, sheet: usize, sorted: &mut [RangeRef]) -> Option<(gridcraft_model::Workbook, RangeRef)> {
+    sorted.sort_unstable_by_key(|r| (r.start.row, r.start.col));
+    let first = *sorted.first()?;
+    let width = sorted.iter().take_while(|r| r.start.row == first.start.row).count();
+    let columns = sorted.get(..width)?;
+    if width < 2 || width == sorted.len() {
+        return None;
+    }
+    let left = first.start.col;
+    let right = columns.last()?.end.col;
+    let mut rows = Vec::new();
+    for row in sorted.chunks(width) {
+        let start = row.first()?.start.row;
+        let end = row.first()?.end.row;
+        if row.len() != width
+            || row.iter().zip(columns).any(|(r, c)| r.start.row != start || r.end.row != end || r.start.col != c.start.col || r.end.col != c.end.col)
+        {
+            return None;
+        }
+        rows.push(RangeRef::new(CellRef::new(start, left), CellRef::new(end, right)));
+    }
+    let (vertical, block) = slide_together(wb, sheet, &rows)?;
+    let strips: Vec<_> =
+        columns.iter().map(|c| RangeRef::new(CellRef::new(block.start.row, c.start.col), CellRef::new(block.end.row, c.end.col))).collect();
+    slide_together(&vertical, sheet, &strips)
+}
+
+/// Copies areas lining up in a rectangular grid, or covering the same rows (they
 /// slide together side by side, left to right) or all cover the same columns (stacked, top to
 /// bottom), without overlapping. Returns a copy of the workbook whose sheet holds the areas packed
 /// into one block at the first area's place, and that block. Formulas travel as their values, as
@@ -134,7 +164,7 @@ fn slide_together(wb: &gridcraft_model::Workbook, sheet: usize, areas: &[RangeRe
     } else if down {
         sorted.sort_by_key(|a| a.start.row);
     } else {
-        return None;
+        return slide_grid(wb, sheet, &mut sorted);
     }
     if sorted.windows(2).any(|w| matches!(w, [a, b] if a.intersects(b))) {
         return None;

@@ -2269,6 +2269,24 @@ fn paper_names_keep_their_xlsx_id_and_an_unstated_paper_writes_none() {
 /// intersects it and write the table part from `Table::filter`, which was empty: the criteria
 /// were lost on every save, leaving the rows hidden with no filter to clear on reopen.
 #[test]
+fn extended_filter_comparisons_round_trip_in_order() {
+    let mut wb = Workbook::new();
+    let filter = AutoFilter {
+        range: rr("A1:A4"),
+        criteria: vec![(
+            0,
+            FilterCriterion::Conditions {
+                rules: vec![("=".into(), "A".into()), ("=".into(), "B".into()), ("<>".into(), "C&D".into()), (">=".into(), "10".into())],
+                and: false,
+            },
+        )],
+    };
+    wb.sheet_mut(0).unwrap().autofilter = Some(filter.clone());
+    let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+    assert_eq!(back.sheet(0).unwrap().autofilter.as_ref(), Some(&filter));
+}
+
+#[test]
 fn a_table_filter_criteria_survive_a_round_trip() {
     let mut wb = Workbook::new();
     let s = wb.sheet_mut(0).unwrap();

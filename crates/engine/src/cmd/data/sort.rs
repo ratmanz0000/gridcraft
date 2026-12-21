@@ -263,7 +263,8 @@ fn do_sort(s: &mut Session, sheet: usize, r: RangeRef, header: bool, keys: Vec<S
             let row = body.start.row + i as u32;
             match h {
                 Some(info) => {
-                    shm.rows.insert(row, LineInfo { hidden: shm.rows.get(&row).is_some_and(|x| x.hidden), ..info });
+                    let old = shm.rows.get(&row).copied().unwrap_or_default();
+                    shm.rows.insert(row, LineInfo { hidden: old.hidden, manual_hidden: old.manual_hidden, filter_hidden: old.filter_hidden, ..info });
                 }
                 None => {
                     if let Some(e) = shm.rows.get_mut(&row) {

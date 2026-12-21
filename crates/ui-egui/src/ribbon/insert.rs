@@ -16,12 +16,14 @@ pub(super) fn insert(app: &mut SheetApp, ui: &mut Ui) {
         act(app, "insert.table", json!({}));
     }
     sep(ui);
+    let lang = app.ui.language;
     let pic = big_button(ui, Icon::Picture, "Pictures", "Insert a picture", true);
     anchor_keytip(app, ui, &pic, &["insert.picture"]);
-    pic.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Pictures"));
+    pic.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), lang.tr("Pictures")));
     egui::Popup::menu(&pic).show(|ui| {
         for (label, placement) in [("Place in Cell", "cell"), ("Place over Cells", "overCells")] {
-            if ui.button(label).clicked() {
+            let icon = if placement == "cell" { Icon::Table } else { Icon::Picture };
+            if ui.button((icons::button_icon(icon, 16.), lang.tr(label))).clicked() {
                 app.open_dialog("insertPicture", json!({"placement": placement}));
                 ui.close();
             }
@@ -35,11 +37,33 @@ pub(super) fn insert(app: &mut SheetApp, ui: &mut Ui) {
             ("Rounded Rectangle", "roundedRectangle"),
             ("Oval", "ellipse"),
             ("Triangle", "triangle"),
-            ("Line", "line"),
+            ("Shape|Line", "line"),
             ("Arrow", "arrow"),
             ("Text Box", "textBox"),
         ] {
-            if ui.button(label).clicked() {
+            let preview = egui::Atom::paint(vec2(18., 18.), move |ui, args| {
+                let p = ui.painter();
+                let r = args.rect.shrink(2.);
+                let c = args.fallback_text_color;
+                let stroke = egui::Stroke::new(1.4, c);
+                match kind {
+                    "ellipse" => {
+                        p.add(egui::epaint::EllipseShape::stroke(r.center(), r.size() * vec2(0.5, 0.36), stroke));
+                    }
+                    "triangle" => {
+                        p.add(egui::Shape::closed_line(vec![r.center_top(), r.left_bottom(), r.right_bottom()], stroke));
+                    }
+                    "line" => {
+                        p.line_segment([r.left_bottom(), r.right_top()], stroke);
+                    }
+                    "arrow" => p.arrow(r.left_bottom(), r.right_top() - r.left_bottom(), stroke),
+                    "textBox" => icons::paint(p, args.rect, Icon::TextBox, c),
+                    _ => {
+                        p.rect_stroke(r.shrink2(vec2(0., 2.)), if kind == "rectangle" { 0. } else { 4. }, stroke, egui::StrokeKind::Inside);
+                    }
+                }
+            });
+            if ui.button((preview, lang.tr(label))).clicked() {
                 act(app, "insert.shape", json!({"kind": kind}));
             }
         }
@@ -55,7 +79,9 @@ pub(super) fn insert(app: &mut SheetApp, ui: &mut Ui) {
                     ui.painter().rect_filled(r, 4.0, Tokens::get(ui.ctx()).hover);
                 }
                 icons::paint(ui.painter(), r.shrink(6.0), *icon, Tokens::get(ui.ctx()).text);
-                if resp.on_hover_text(*name).clicked() {
+                let description = lang.tr(name);
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), description));
+                if resp.on_hover_text(description).clicked() {
                     act(app, "insert.icons", json!({"name": name}));
                     ui.close();
                 }

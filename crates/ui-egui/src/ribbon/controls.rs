@@ -2,7 +2,7 @@ use super::{Rect, Sense, SheetApp, Stroke, StrokeKind, Style, Tokens, Ui, keytip
 
 pub(super) fn sep(ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
-    let (r, _) = ui.allocate_exact_size(vec2(13.0, 72.0), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(8.0, 72.0), Sense::hover());
     ui.painter().line_segment([pos2(r.center().x, r.top() + 6.0), pos2(r.center().x, r.bottom() - 6.0)], Stroke::new(1.0, t.separator));
 }
 
@@ -283,6 +283,18 @@ pub(super) fn menu_items(app: &mut SheetApp, ui: &mut Ui, items: &[(&str, &str, 
         let lang = app.ui.language;
         use crate::icons::Icon;
         let icon = match *id {
+            "edit.fillDown" => Some(Icon::Chevron),
+            "edit.fillUp" => Some(Icon::ChevronUp),
+            "edit.fillRight" => Some(Icon::Right),
+            "edit.fillLeft" => Some(Icon::Left),
+            "dialog:series" => Some(Icon::ChartLine),
+            "edit.flashFill" => Some(Icon::FillDown),
+            "home.clearRules" => Some(if p.get("sheet").is_some() { Icon::Sheet } else { Icon::Eraser }),
+            "home.conditionalFormat" => Some(if p["rule"]["bottom"] == true || p["rule"]["below"] == true { Icon::Chevron } else { Icon::ChevronUp }),
+            "home.mergeCenter" => Some(Icon::Merge),
+            "home.mergeAcross" => Some(Icon::MergeRows),
+            "home.mergeCells" => Some(Icon::MergeCells),
+            "home.unmergeCells" => Some(Icon::Unmerge),
             "dialog:insertCells" => Some(Icon::Insert),
             "dialog:deleteCells" => Some(Icon::Delete),
             "home.insertRows" | "home.deleteRows" => Some(Icon::EditRow { insert: *id == "home.insertRows" }),
@@ -306,6 +318,11 @@ pub(super) fn menu_items(app: &mut SheetApp, ui: &mut Ui, items: &[(&str, &str, 
             "data.clearFilter" => Some(Icon::Eraser),
             "data.reapply" => Some(Icon::Redo),
             _ => None,
+        };
+        let label = match *id {
+            "edit.fillRight" => "Fill|Right",
+            "edit.fillLeft" => "Fill|Left",
+            _ => *label,
         };
         let response = if let Some(icon) = icon {
             let font = egui::TextStyle::Button.resolve(ui.style());

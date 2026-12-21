@@ -1,3 +1,47 @@
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn inserting_before_pending_formulas_moves_repairs_and_respects_forced_recalculation() {
+    use gridcraft_model::{Cell, Formula, Workbook};
+    for force in [false, true] {
+        let mut wb = Workbook::new();
+        wb.opening_recalc = true;
+        let input = CellRef::new(0, 0);
+        let result = CellRef::new(0, 1);
+        let sheet = wb.sheet_mut(0).unwrap();
+        sheet.set_value(input, Value::Number(3.));
+        let mut formula = Cell::formula(Formula::new("A1*2"));
+        if force {
+            formula.value = Value::Number(99.);
+        }
+        sheet.cells.set(result, formula);
+        let mut session = Session::new();
+        let mut doc = crate::DocState::from_saved(wb, None, "pending".into(), crate::Trust::FromFile);
+        doc.interactive_calc = true;
+        if !force {
+            doc.open_cache = std::sync::Arc::downgrade(&doc.wb);
+            doc.open_edits.push((0, result));
+        }
+        session.add_document(doc);
+        assert!(session.poll_open_recalc().unwrap());
+        session.execute("home.insertSheet", json!({"before":0})).unwrap();
+        let d = session.doc().unwrap();
+        assert!(d.wb.opening_recalc);
+        if !force {
+            assert_eq!(d.open_edits, [(1, result)]);
+        }
+        session.execute("cell.set", json!({"cell":"A1","input":"17"})).unwrap();
+        session.finish_open_for_output().unwrap();
+        let d = session.doc().unwrap();
+        assert_eq!(d.wb.sheets[0].value(input), Value::Number(17.));
+        assert_eq!(d.wb.sheets[1].value(result), Value::Number(6.));
+        assert!(!d.wb.opening_recalc);
+        assert!(d.is_dirty());
+        session.execute("edit.undo", json!({"steps":2})).unwrap();
+        session.finish_open_for_output().unwrap();
+        assert_eq!(session.doc().unwrap().wb.sheets[0].value(result), Value::Number(6.));
+    }
+}
+
 use gridcraft_core::{CellRef, Value};
 use serde_json::json;
 
@@ -2447,6 +2491,38 @@ fn clearing_a_filtered_selection_leaves_the_rows_the_filter_hides() {
     s.execute("edit.clearContents", json!({"range": "A3:A5"})).unwrap();
     assert_eq!(v(&s, "A3"), Value::Empty);
     assert_eq!(v(&s, "A5"), Value::Empty);
+}
+
+#[test]
+fn manual_hiding_survives_filter_changes_and_unhide_respects_filtered_rows() {
+    let mut s = s();
+    let rows = [["Name", "Status"], ["John", "A"], ["Mary", "B"], ["David", "A"], ["Sarah", "B"]];
+    s.execute("range.setValues", json!({"range": "A1", "values": rows})).unwrap();
+    s.execute("home.hideRows", json!({"rows": "2:2"})).unwrap();
+    s.execute("data.filter", json!({"range": "A1:B5"})).unwrap();
+    s.execute("data.filterBy", json!({"column": "B", "values": ["A"]})).unwrap();
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert!(sh.is_row_hidden(1) && !sh.is_row_filtered(1));
+    assert!(sh.is_row_filtered(2));
+    s.execute("edit.clearContents", json!({"range": "A2:A3"})).unwrap();
+    assert_eq!(v(&s, "A2"), Value::Empty);
+    assert_eq!(v(&s, "A3"), Value::from("Mary"));
+    s.execute("home.hideRows", json!({"rows": "3:3"})).unwrap();
+    s.execute("data.filterBy", json!({"column": "B", "values": ["B"]})).unwrap();
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert!(sh.is_row_filtered(1));
+    assert!(sh.is_row_hidden(2) && !sh.is_row_filtered(2));
+    s.execute("home.unhideRows", json!({"rows": "4:5"})).unwrap();
+    assert!(s.doc().unwrap().wb.active().unwrap().is_row_filtered(3));
+    s.execute("data.clearFilter", json!({})).unwrap();
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert!(sh.is_row_hidden(1) && sh.is_row_hidden(2));
+    assert!(!sh.is_row_hidden(3));
+    s.execute("data.filterBy", json!({"column": "B", "values": ["A"]})).unwrap();
+    s.execute("data.filter", json!({"range": "A1:B5"})).unwrap();
+    let sh = s.doc().unwrap().wb.active().unwrap();
+    assert!(sh.is_row_hidden(1) && sh.is_row_hidden(2));
+    assert!(!sh.is_row_hidden(4));
 }
 
 /// Top 10 keeps the top or bottom N items or percent, ties at the threshold included.
@@ -9322,8 +9398,20 @@ fn array_cache_open_repairs_only_missing_children_and_tracks_edits() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn staged_open_repairs_partial_cache_before_output() {
+    check_partial_cache_before_output(false);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn staged_open_honours_forced_refresh_before_output() {
+    check_partial_cache_before_output(true);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn check_partial_cache_before_output(force: bool) {
     use gridcraft_core::RangeRef;
     use gridcraft_model::{Cell, Formula, Workbook};
+    use std::io::{Cursor, Read, Write};
     let mut wb = Workbook::new();
     let sheet = wb.sheet_mut(0).unwrap();
     sheet.set_value(CellRef::new(0, 0), Value::Number(2.));
@@ -9338,7 +9426,27 @@ fn staged_open_repairs_partial_cache_before_output() {
     sheet.cells.set(anchor, Cell { value: Value::Number(8.), ..Cell::formula(f) });
     sheet.spill_ranges.insert(anchor, range);
     sheet.cells.set(CellRef::new(0, 3), Cell { value: Value::Number(99.), ..Cell::formula(Formula::new("C1+C2")) });
-    let bytes = gridcraft_xlsx::write_xlsx(&wb).unwrap();
+    let mut bytes = gridcraft_xlsx::write_xlsx(&wb).unwrap();
+    if !force {
+        // Our writer requests a full refresh for a missing scalar. Also exercise
+        // a producer that leaves the same cache holes without requesting it.
+        let mut input = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for i in 0..input.len() {
+            let mut part = input.by_index(i).unwrap();
+            if part.name().unwrap() == "xl/workbook.xml" {
+                let mut xml = String::new();
+                part.read_to_string(&mut xml).unwrap();
+                let clean = xml.replace(" fullCalcOnLoad=\"1\"", "");
+                assert_ne!(xml, clean);
+                output.start_file("xl/workbook.xml", zip::write::SimpleFileOptions::default()).unwrap();
+                output.write_all(clean.as_bytes()).unwrap();
+            } else {
+                output.raw_copy_file(part).unwrap();
+            }
+        }
+        bytes = output.finish().unwrap().into_inner();
+    }
     let mut session = Session::new();
     session.start_import("partial.xlsx".into(), bytes, gridcraft_xlsx::Format::Xlsx).unwrap();
     while session.poll_import().unwrap().is_none() {
@@ -9353,7 +9461,11 @@ fn staged_open_repairs_partial_cache_before_output() {
     assert_eq!(v(&session, "B1"), Value::Number(14.));
     assert_eq!(v(&session, "C2"), Value::Number(8.));
     assert_eq!(v(&session, "D1"), Value::Number(36.));
-    assert!(session.doc().unwrap().calc.last_recalc_cells < 10);
+    if force {
+        assert!(session.doc().unwrap().calc.last_recalc_cells >= 10_003);
+    } else {
+        assert!(session.doc().unwrap().calc.last_recalc_cells < 10);
+    }
     assert!(session.doc().unwrap().is_dirty());
 }
 

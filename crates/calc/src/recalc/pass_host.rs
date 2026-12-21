@@ -37,6 +37,7 @@ pub(super) struct PassHost<'a> {
     wb: &'a Workbook,
     exprs: &'a HashMap<Key, std::sync::Arc<Expr>>,
     pub(super) results: HashMap<Key, Value>,
+    pub(super) style_requests: HashMap<Key, usize>,
     pub(super) saved_formulas: Option<&'a HashMap<Key, SavedFormula>>,
     pub(super) retained: Option<&'a mut HashMap<Key, SavedFormulaReason>>,
     in_progress: HashSet<Key>,
@@ -145,6 +146,7 @@ impl<'a> PassHost<'a> {
             wb,
             exprs,
             results: HashMap::with_capacity_and_hasher(exprs.len(), Default::default()),
+            style_requests: HashMap::default(),
             saved_formulas: None,
             retained: None,
             in_progress: HashSet::default(),
@@ -411,12 +413,12 @@ impl PassHost<'_> {
         let expr = std::sync::Arc::clone(expr);
         let outer_out_of_stack = std::mem::replace(&mut self.out_of_stack, false);
         let saved = self.saved_formulas.and_then(|formulas| formulas.get(&k));
-        let v = {
+        let (v, requested_style) = {
             let mut ev = Evaluator::new(self, k.0, k.1);
             if saved.is_some() {
                 ev.track_unavailable();
             }
-            ev.value_root(&expr)
+            (ev.value_root(&expr), ev.requested_style)
         };
         let out_of_stack = std::mem::replace(&mut self.out_of_stack, outer_out_of_stack);
         if out_of_stack && self.depth > 1 && self.suspend.is_none() {
@@ -443,6 +445,11 @@ impl PassHost<'_> {
             return Value::Error(CellError::Calc);
         }
         // Resolve the fallback before storing the value or letting dependents read it.
+        if let Some(index) = requested_style {
+            self.style_requests.insert(k, index);
+        } else if !self.style_requests.is_empty() {
+            self.style_requests.remove(&k);
+        }
         let v = if let Some(saved) = saved {
             let (value, reason) = saved.resolve(v);
             if let Some(retained) = &mut self.retained {

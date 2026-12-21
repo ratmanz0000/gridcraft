@@ -373,7 +373,19 @@ pub(super) fn ref_edit(app: &SheetApp, ui: &mut egui::Ui, d: &mut Dialog, key: &
             } else if pressed || sel != d.refs.seen {
                 // The person selected on the grid, even the cell already selected: the selection
                 // becomes the reference.
-                s = sel.clone();
+                s = if d.name == "printTitles"
+                    && !sel.contains('!')
+                    && let Some(range) = gridcraft_engine::core::RangeRef::parse(&sel)
+                {
+                    use gridcraft_engine::core::col_to_letters;
+                    match key {
+                        "titleRows" => format!("${}:${}", range.start.row + 1, range.end.row + 1),
+                        "titleCols" => format!("${}:${}", col_to_letters(range.start.col), col_to_letters(range.end.col)),
+                        _ => sel.clone(),
+                    }
+                } else {
+                    sel.clone()
+                };
                 d.refs.seen = sel;
                 d.refs.seen_sheet = sheet;
                 d.refs.refocus = true;

@@ -186,6 +186,13 @@ fn insert_header_and_footer_switches_to_page_layout_view() {
     assert_eq!(h.state().session.doc().unwrap().wb.active().unwrap().view, SheetViewMode::PageLayout);
     let e = h.state().grid.hf_edit.as_ref().expect("the header is being edited");
     assert_eq!((e.footer, e.section, e.texts[0].as_str()), (false, 1, "Left"));
+    h.state_mut().grid.hf_edit.as_mut().unwrap().texts[1] = "Report".into();
+    h.get_by_label("Back to Sheet").click();
+    h.run_steps(4);
+    assert!(h.state().grid.hf_edit.is_none());
+    let sheet = h.state().session.doc().unwrap().wb.active().unwrap();
+    assert_eq!(sheet.view, SheetViewMode::Normal);
+    assert!(sheet.print.header.contains("Report"));
 }
 
 fn margins(h: &Harness) -> [f32; 6] {

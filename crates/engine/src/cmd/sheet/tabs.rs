@@ -25,6 +25,7 @@ pub(super) fn insert_sheet(s: &mut Session, p: &Json) -> Result<Json> {
         }
         cx.wb.set_active_sheet(at);
         *cx.sel = crate::Selection::default();
+        cx.blank_sheet_at = Some(at);
         cx.structural = true;
         Ok(at)
     })?;

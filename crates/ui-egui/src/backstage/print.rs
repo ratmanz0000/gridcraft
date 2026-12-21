@@ -30,6 +30,7 @@ pub(super) fn print(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &m
     }
     let sheet = doc.wb.active_sheet();
     let settings = doc.wb.active().map(|sh| &sh.print);
+    let saved_area = settings.and_then(|st| st.print_area).map(|r| r.a1());
     let base = settings.map_or([18., 18., 19., 19., 8., 8.], |st| st.margins.map(|x| (x * 25.4).clamp(0., 508.)));
     let center = settings.map_or([false; 2], |st| [st.center_h, st.center_v]);
     bs.print_options.params(&mut params);
@@ -69,10 +70,12 @@ pub(super) fn print(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &m
     let total = preview.and_then(|p| p["totalPages"].as_u64()).unwrap_or(pages.len() as u64);
     let error = preview.and_then(|p| p["error"].as_str());
     let valid = !pages.is_empty() && error.is_none() && !dragging;
+    let height = ui.available_height();
     ui.horizontal_top(|ui| {
-        let width = (ui.available_width() * 0.45).clamp(260.0, 380.0);
+        ui.set_height(height);
+        let width = (ui.available_width() * 0.38).clamp(244.0, 350.0);
         ui.allocate_ui_with_layout(vec2(width, ui.available_height()), egui::Layout::top_down(egui::Align::Min), |ui| {
-            let panel = (width - 24.).max(224.);
+            let panel = (width - 18.).max(224.);
             let can_print = valid && (app.services.print_native.is_none() || app.printing.ready());
             ui.horizontal_wrapped(|ui| {
                 let gap = ui.spacing().item_spacing.x;
@@ -81,7 +84,8 @@ pub(super) fn print(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &m
                 let side = font.size.max(18.);
                 let pdf = lang.tr("Save as PDF…");
                 let label_width = ui.painter().layout_no_wrap(pdf.to_owned(), font, t.text).size().x;
-                let width = if label_width + side + gap + 2. * ui.spacing().button_padding.x > half { panel } else { half };
+                let pdf = if label_width + side + gap + 2. * ui.spacing().button_padding.x > half { "PDF…" } else { pdf };
+                let width = half;
                 let ink = t.on_accent;
                 let glyph = egui::Atom::paint(vec2(side, side), move |ui, args| crate::icons::paint(ui.painter(), args.rect, Icon::Print, ink));
                 let print = egui::Button::new((glyph, egui::RichText::new(lang.tr("Print")).strong().color(ink))).fill(t.accent).corner_radius(5.);
@@ -94,6 +98,7 @@ pub(super) fn print(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &m
                         valid,
                         egui::Button::new((button_icon(Icon::ExportPdf, side), pdf)).fill(t.hover).corner_radius(5.).min_size(vec2(width, 34.)),
                     )
+                    .on_hover_text(lang.tr("Save as PDF…"))
                     .clicked()
                 {
                     app.run_or_alert("file.exportPdf", params.clone());
@@ -102,9 +107,22 @@ pub(super) fn print(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &m
             ui.separator();
             egui::ScrollArea::vertical().id_salt("print_settings").show(ui, |ui| {
                 ui.set_width(panel);
-                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.spacing_mut().item_spacing.y = 5.0;
+                ui.spacing_mut().interact_size.y = 27.;
+                ui.spacing_mut().button_padding.y = 4.;
+                ui.add_space(4.);
                 ui.visuals_mut().widgets.inactive.weak_bg_fill = t.input_bg;
                 ui.visuals_mut().widgets.inactive.bg_fill = t.input_bg;
+                if let Some(discover) = &app.services.printers
+                    && let Err(error) = crate::printing::show_printer(&mut app.printing, ui, discover, app.services.printer_preferences, |label| {
+                        lang.tr(label).to_owned()
+                    })
+                {
+                    app.alert(format!("{} {error}", lang.tr("Could not open printer settings.")));
+                }
+                if app.services.printers.is_some() {
+                    ui.separator();
+                }
                 section(ui, Icon::Sheet, lang.tr("Print What"));
                 let scope_label = |scope: PrintScope| {
                     let mut label = lang.tr(scope.label()).to_owned();
@@ -122,7 +140,7 @@ pub(super) fn print(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &m
                         for scope in PrintScope::ALL {
                             if ui.add(egui::Button::selectable(bs.print_scope == scope, scope_label(scope)).truncate()).clicked() {
                                 if scope == PrintScope::CellRange && bs.print_cells.is_empty() {
-                                    bs.print_cells.clone_from(&selection);
+                                    bs.print_cells.clone_from(saved_area.as_ref().unwrap_or(&selection));
                                 }
                                 bs.print_scope = scope;
                                 bs.preview_page = 0;
@@ -138,6 +156,7 @@ pub(super) fn print(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &m
                     let mut draft = match bs.print_scope {
                         PrintScope::Selection => selection.clone(),
                         PrintScope::CellRange => bs.print_cells.clone(),
+                        PrintScope::ActiveSheets => saved_area.clone().unwrap_or_default(),
                         _ => String::new(),
                     };
                     if cells
@@ -170,13 +189,10 @@ pub(super) fn print(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &m
                     ui.label(format!("{} · {}", lang.tr("Selected pages"), pages.len()));
                 }
                 ui.separator();
-                if let Some(discover) = &app.services.printers
-                    && let Err(error) =
-                        crate::printing::show(&mut app.printing, ui, discover, app.services.printer_preferences, |label| lang.tr(label).to_owned())
-                {
-                    app.alert(format!("{} {error}", lang.tr("Could not open printer settings.")));
+                if app.services.printers.is_some() {
+                    crate::printing::show_options(&mut app.printing, ui, |label| lang.tr(label).to_owned());
+                    ui.separator();
                 }
-                ui.separator();
                 section(ui, Icon::Zoom, lang.tr("Scaling"));
                 let modes = [
                     ("", "Use Page Setup"),
@@ -191,7 +207,15 @@ pub(super) fn print(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &m
                     .selected_text(lang.tr(selected))
                     .show_ui(ui, |ui| {
                         for (axis, label) in modes {
-                            if ui.selectable_value(&mut bs.fit_axis, axis, lang.tr(label)).changed() {
+                            let icon = match axis {
+                                "sheet" => Icon::FitPage,
+                                "columns" => Icon::FitColumns,
+                                "rows" => Icon::FitRows,
+                                _ => Icon::Settings,
+                            };
+                            let button = egui::Button::selectable(bs.fit_axis == axis, (button_icon(icon, 18.), lang.tr(label))).truncate();
+                            if ui.add_sized([ui.available_width(), 28.], button).accessible_name(lang.tr(label)).on_hover_text(lang.tr(label)).clicked() {
+                                bs.fit_axis = axis;
                                 bs.preview_page = 0;
                             }
                         }
@@ -205,7 +229,7 @@ pub(super) fn print(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &m
                 bs.print_options.controls(ui, base, center);
             });
         });
-        ui.add_space(24.0);
+        ui.add_space(6.0);
         ui.vertical(|ui| {
             if pages.is_empty() {
                 dim(ui, lang.tr("Nothing to print."));
@@ -213,19 +237,89 @@ pub(super) fn print(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &m
             }
             let last = pages.len().saturating_sub(1);
             bs.preview_page = bs.preview_page.min(last);
+            let well = vec2(ui.available_width().max(1.0), (height - 100.0).max(1.0));
+            let viewport = Rect::from_min_size(ui.next_widget_position(), well);
+            let over = ui.rect_contains_pointer(viewport);
+            let keys = app.dialog.is_none() && !ui.ctx().egui_wants_keyboard_input() && !egui::Popup::is_any_open(ui.ctx());
+            let mut pan = egui::Vec2::ZERO;
+            let mut zoom = if over && app.dialog.is_none() { ui.input(|i| i.zoom_delta()) } else { 1. };
+            let mut fit = false;
+            if keys {
+                ui.input_mut(|i| {
+                    use egui::{Key, Modifiers};
+                    if i.consume_key(Modifiers::COMMAND, Key::Plus) || i.consume_key(Modifiers::COMMAND, Key::Equals) {
+                        zoom *= 1.2;
+                    }
+                    if i.consume_key(Modifiers::COMMAND, Key::Minus) {
+                        zoom /= 1.2;
+                    }
+                    fit = i.consume_key(Modifiers::COMMAND, Key::Num0);
+                    if i.modifiers.is_none() {
+                        for (key, delta) in [
+                            (Key::ArrowLeft, vec2(-48., 0.)),
+                            (Key::ArrowRight, vec2(48., 0.)),
+                            (Key::ArrowUp, vec2(0., -48.)),
+                            (Key::ArrowDown, vec2(0., 48.)),
+                        ] {
+                            if i.consume_key(Modifiers::NONE, key) {
+                                pan += delta;
+                            }
+                        }
+                        if i.consume_key(Modifiers::NONE, Key::PageDown) {
+                            bs.preview_page = (bs.preview_page + 1).min(last);
+                        }
+                        if i.consume_key(Modifiers::NONE, Key::PageUp) {
+                            bs.preview_page = bs.preview_page.saturating_sub(1);
+                        }
+                        if i.consume_key(Modifiers::NONE, Key::Home) {
+                            bs.preview_page = 0;
+                        }
+                        if i.consume_key(Modifiers::NONE, Key::End) {
+                            bs.preview_page = last;
+                        }
+                    }
+                });
+            }
             let Some(page) = pages.get(bs.preview_page) else { return };
             // Paper proportions from the preview (points); hostile sizes fall back to Letter.
             let w = page.get("width").and_then(Json::as_f64).filter(|w| w.is_finite() && *w > 1.0).unwrap_or(612.0) as f32;
             let h = page.get("height").and_then(Json::as_f64).filter(|h| h.is_finite() && *h > 1.0).unwrap_or(792.0) as f32;
             // Use WordCraft's preview controls, painting spreadsheet cells at the chosen zoom.
-            let well = vec2(ui.available_width().max(80.0), (ui.available_height() - 108.0).max(100.0));
+            let paper = (uid, sheet, w, h);
+            let changed = bs.preview_paper.replace(paper) != Some(paper);
             let view = &mut bs.preview_view;
+            if changed || fit {
+                view.fit = true;
+            } else if zoom.is_finite() && zoom > 0. && zoom != 1. {
+                view.fit = false;
+                view.transform.scale = (view.transform.scale * zoom).clamp(*view.range.start(), *view.range.end());
+            }
             if view.fit {
-                view.transform = PreviewPane::fit_view(vec2(w, h), well, &view.range);
+                let inside = (well - vec2(16., 16.)).max(vec2(1., 1.));
+                view.transform = PreviewPane::fit_view(vec2(w, h), inside, &(f32::MIN_POSITIVE..=*view.range.end()));
             }
             let scale = view.transform.scale;
-            egui::ScrollArea::both().id_salt("print_preview").max_height(well.y).auto_shrink([false, false]).show(ui, |ui| {
-                let (rect, _) = ui.allocate_exact_size(vec2(w * scale, h * scale), Sense::hover());
+            let size = vec2(w * scale, h * scale);
+            let extent = well.max(size + vec2(16., 16.));
+            let mut area = egui::ScrollArea::both().id_salt("print_preview").max_width(well.x).max_height(well.y).auto_shrink([false, false])
+                .scroll_source(egui::scroll_area::ScrollSource::ALL);
+            if view.fit {
+                area = area.scroll_offset(egui::Vec2::ZERO);
+            } else if let Some((offset, previous, old_scale)) = bs.preview_scroll
+                && (scale != old_scale || pan != egui::Vec2::ZERO)
+            {
+                // Each canvas centres the paper, even when only one axis overflows.
+                let focus = if over && zoom != 1. {
+                    ui.input(|i| i.pointer.hover_pos()).unwrap_or(viewport.center())
+                } else {
+                    viewport.center()
+                } - viewport.min;
+                let anchored = extent * 0.5 + (offset + focus - previous * 0.5) * (scale / old_scale) - focus;
+                area = area.scroll_offset((anchored + pan).max(egui::Vec2::ZERO));
+            }
+            let scrolled = area.show(ui, |ui| {
+                let (canvas, _) = ui.allocate_exact_size(extent, Sense::hover());
+                let rect = Rect::from_center_size(canvas.center(), size);
                 let p = ui.painter();
                 p.rect_filled(rect.translate(vec2(2.0, 3.0)), 2.0, t.shadow);
                 p.rect_filled(rect, 2.0, t.grid_bg);
@@ -237,6 +331,7 @@ pub(super) fn print(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &m
                     }
                 }
             });
+            bs.preview_scroll = Some((scrolled.state.clamped_offset(), extent, scale));
             let sheet = page.get("sheet").and_then(Json::as_str).unwrap_or("");
             let range = page.get("range").and_then(Json::as_str).unwrap_or("");
             ui.add_space(4.0);
@@ -262,6 +357,7 @@ pub(super) fn print(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &m
                 if ui.button(lang.tr("Fit Page")).clicked() {
                     view.fit = true;
                 }
+                ui.label("?").on_hover_text(lang.tr("Ctrl + wheel or Ctrl +/−: zoom. Drag or use arrows to pan. Ctrl+0: fit page. Page Up/Down: change page. Home/End: first/last page."));
             });
         });
     });

@@ -185,7 +185,21 @@ pub fn read_autofilter(cx: &mut Ctx<'_>, e: &El) -> Option<AutoFilter> {
         } else if let Some(cf) = fc.child("customFilters") {
             let mut it = cf.kids("customFilter").map(|c| (filter_op(c.attr("operator")).to_string(), c.attr("val").unwrap_or("").to_string()));
             let Some(a) = it.next() else { continue };
-            FilterCriterion::Custom { a, b: it.next(), and: cf.flag("and", false) }
+            let b = it.next();
+            let and = cf.flag("and", false);
+            let extra = fc
+                .kids("extLst")
+                .flat_map(|list| list.kids("ext"))
+                .filter(|ext| ext.attr("uri") == Some(GC_FILTER_EXT_URI))
+                .filter_map(|ext| ext.child("conditions"))
+                .flat_map(|e| e.kids("rule"))
+                .map(|c| (filter_op(c.attr("operator")).to_string(), c.attr("val").unwrap_or("").to_string()));
+            let mut extra = extra.peekable();
+            if extra.peek().is_some() {
+                FilterCriterion::Conditions { rules: std::iter::once(a).chain(b).chain(extra).collect(), and }
+            } else {
+                FilterCriterion::Custom { a, b, and }
+            }
         } else if let Some(t) = fc.child("top10") {
             FilterCriterion::Top10 {
                 bottom: !t.flag("top", true),

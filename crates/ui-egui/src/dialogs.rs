@@ -362,10 +362,49 @@ impl Dialog {
         if self.fixed_width() && self.break_positions().is_none() {
             return Err(app.ui.language.tr(Self::INVALID_BREAKS).into());
         }
-        if self.name == "pageSetup" && (self.page_setup_target.is_none() || self.page_setup_target != app.sheet_key()) {
+        if self.name == "printTitles" {
+            for key in ["printArea", "titleRows", "titleCols"] {
+                let value = self.values.get(key).and_then(Json::as_str).unwrap_or_default().trim();
+                if value.is_empty() {
+                    continue;
+                }
+                let Some(range) = RangeRef::parse(value).filter(|_| !value.contains('!')) else {
+                    return Err(app.ui.language.tr("Select a range on this worksheet.").into());
+                };
+                if (key == "titleRows" && !range.is_full_rows()) || (key == "titleCols" && !range.is_full_cols()) {
+                    return Err(app.ui.language.tr("Use row numbers such as 1:3 or column letters such as A:B.").into());
+                }
+            }
+        }
+        if matches!(self.name.as_str(), "pageSetup" | "printTitles")
+            && (self.page_setup_target.is_none() || self.page_setup_target != app.sheet_key())
+        {
             return Err("Return to the original worksheet to apply page setup, or cancel and reopen Page Setup.".into());
         }
         Ok(())
+    }
+
+    fn print_titles(app: &SheetApp) -> Dialog {
+        use gridcraft_engine::core::col_to_letters;
+        let settings = app.session.active().and_then(|d| d.wb.active()).map(|s| &s.print);
+        let area = settings.and_then(|p| p.print_area).map(|r| r.a1()).unwrap_or_default();
+        let rows = settings.and_then(|p| p.title_rows).map(|(a, b)| format!("${}:${}", a + 1, b + 1)).unwrap_or_default();
+        let cols = settings.and_then(|p| p.title_cols).map(|(a, b)| format!("${}:${}", col_to_letters(a), col_to_letters(b))).unwrap_or_default();
+        let mut dialog = Dialog::form(
+            "printTitles",
+            "Print Titles",
+            "pageLayout.pageSetup",
+            vec![
+                Field::Ref { key: "printArea", label: "Print area:" },
+                Field::Ref { key: "titleRows", label: "Rows to repeat at top:" },
+                Field::Ref { key: "titleCols", label: "Columns to repeat at left:" },
+                Field::Check { key: "gridlines", label: "Print gridlines" },
+                Field::Check { key: "headings", label: "Print row and column headings" },
+            ],
+            json!({"printArea": area, "titleRows": rows,"titleCols": cols,"gridlines":settings.is_some_and(|p|p.gridlines),"headings":settings.is_some_and(|p|p.headings)}),
+        );
+        dialog.page_setup_target = app.sheet_key();
+        dialog
     }
 
     fn page_setup(app: &SheetApp) -> Dialog {
@@ -389,12 +428,12 @@ impl Dialog {
             "Page Setup",
             "pageLayout.pageSetup",
             vec![
-                Number { key: "left", label: "Left margin (in):" },
-                Number { key: "right", label: "Right margin (in):" },
-                Number { key: "top", label: "Top margin (in):" },
-                Number { key: "bottom", label: "Bottom margin (in):" },
-                Number { key: "header", label: "Header (in):" },
-                Number { key: "footer", label: "Footer (in):" },
+                Number { key: "left", label: "Left margin (mm):" },
+                Number { key: "right", label: "Right margin (mm):" },
+                Number { key: "top", label: "Top margin (mm):" },
+                Number { key: "bottom", label: "Bottom margin (mm):" },
+                Number { key: "header", label: "Header (mm):" },
+                Number { key: "footer", label: "Footer (mm):" },
                 Choice { key: "orientation", label: "Orientation", options: vec![("portrait", "Portrait"), ("landscape", "Landscape")] },
                 Choice {
                     key: "pageOrder",
@@ -778,6 +817,7 @@ impl Dialog {
                 },
             ),
             "pageSetup" => Self::page_setup(app),
+            "printTitles" => Self::print_titles(app),
             "textToColumns" => Dialog::form(
                 "textToColumns",
                 "Convert Text to Columns",

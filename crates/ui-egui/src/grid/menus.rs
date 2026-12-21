@@ -1,18 +1,151 @@
 use super::editor::popup_dismissed;
 use super::geo::Geo;
 use super::tables::filter_table_range;
-use super::{Arc, Drag, FillTag, RangeRef, Rect, Sense, Sheet, SheetApp, Stroke, Tokens, col_to_letters, json, pos2, vec2};
+use super::{Drag, FillTag, RangeRef, Rect, Sense, Sheet, SheetApp, Stroke, Tokens, col_to_letters, json, pos2, vec2};
 use gridcraft_engine::cmd::data::{FilterChoice, filter_search_matches};
 
 type DateKey = (i32, u32, u32);
+
+type Choices = (Vec<FilterChoice>, Option<Vec<FilterChoice>>);
+type Book = gridcraft_engine::model::Workbook;
+#[cfg(not(target_arch = "wasm32"))]
+type Column = (usize, u32, crate::i18n::Language);
+
+#[cfg(not(target_arch = "wasm32"))]
+struct Preparing {
+    key: Column,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    receiver: std::sync::mpsc::Receiver<Choices>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Preparing {
+    fn drop(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Per-window cache. Weak ownership neither pins undo history nor permits stale
+/// hits after an in-place edit: Arc::make_mut detaches outstanding weak pointers.
+#[derive(Default)]
+pub(crate) struct FilterCache {
+    snapshot: std::sync::Weak<gridcraft_engine::model::Workbook>,
+    entries: Vec<(usize, u32, crate::i18n::Language, Choices)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    preparing: Option<Preparing>,
+    #[cfg(not(target_arch = "wasm32"))]
+    warmed: Option<(u64, usize)>,
+}
+
+impl FilterCache {
+    fn cancel(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.preparing = None;
+        }
+    }
+
+    fn get(&mut self, wb: &std::sync::Arc<Book>, sheet: usize, col: u32, lang: crate::i18n::Language) -> Option<Choices> {
+        let snapshot = std::sync::Arc::downgrade(wb);
+        if !self.snapshot.ptr_eq(&snapshot) {
+            self.cancel();
+            self.entries.clear();
+            self.snapshot = snapshot;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.preparing.as_ref().is_some_and(|p| p.key != (sheet, col, lang)) {
+            self.cancel();
+        }
+        if let Some((_, _, _, choices)) = self.entries.iter().find(|(s, c, l, _)| (*s, *c, *l) == (sheet, col, lang)) {
+            return Some(choices.clone());
+        }
+        let compute = || gridcraft_engine::cmd::data::prepare_filter_menu_indexed(wb, sheet, col, |key| lang.tr(key), None);
+        #[cfg(target_arch = "wasm32")]
+        let choices = compute();
+        #[cfg(not(target_arch = "wasm32"))]
+        let choices = if let Some(job) = self.preparing.take() {
+            match job.receiver.try_recv() {
+                Ok(result) => result,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.preparing = Some(job);
+                    return None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => compute(),
+            }
+        } else if wb.sheet(sheet).and_then(|s| s.autofilter.as_ref()).is_some_and(|af| af.range.height() > 4096) {
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = cancel.clone();
+            let source = wb.clone();
+            let (tx, receiver) = std::sync::mpsc::channel();
+            if std::thread::Builder::new()
+                .name("filter-choices".into())
+                .spawn(move || {
+                    let values = gridcraft_engine::cmd::data::prepare_filter_menu_indexed(&source, sheet, col, |key| lang.tr(key), Some(&flag));
+                    if !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = tx.send(values);
+                    }
+                })
+                .is_ok()
+            {
+                self.preparing = Some(Preparing { key: (sheet, col, lang), cancel, receiver });
+                return None;
+            }
+            compute()
+        } else {
+            compute()
+        };
+        let size: usize = choices
+            .0
+            .iter()
+            .chain(choices.1.iter().flatten())
+            .map(|c| {
+                std::mem::size_of::<FilterChoice>()
+                    + c.label.len()
+                    + c.identity.as_ref().map_or(0, String::len)
+                    + c.value.as_ref().map_or(0, String::len)
+            })
+            .sum();
+        if size <= 4 * 1024 * 1024 {
+            if self.entries.len() >= 3 {
+                self.entries.remove(0);
+            }
+            self.entries.push((sheet, col, lang, choices.clone()));
+        }
+        Some(choices)
+    }
+}
 enum Entry {
     Value(usize),
     Group(DateKey, std::ops::Range<usize>, usize, usize),
 }
 
+#[test]
+fn cached_choices_do_not_leak_popup_edits_or_survive_source_changes() {
+    let mut s = gridcraft_engine::Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range":"A1","values":[["Header"],["X"]]})).unwrap();
+    s.execute("data.filter", json!({"range":"A1:A2"})).unwrap();
+    let mut cache = FilterCache::default();
+    let read =
+        |cache: &mut FilterCache, s: &gridcraft_engine::Session| cache.get(&s.active().unwrap().wb, 0, 0, crate::i18n::Language::En).unwrap().0;
+    let mut first = read(&mut cache, &s);
+    first[0].checked = false;
+    assert!(read(&mut cache, &s)[0].checked);
+    s.execute("range.setValues", json!({"range":"A2","values":[["Y"]]})).unwrap();
+    assert_eq!(read(&mut cache, &s)[0].label, "Y");
+}
+
 /// Indexes refer to the popup's immutable order, including duplicate display labels.
 #[derive(Default)]
 pub(crate) struct FilterList {
+    conditions: bool,
+    focus_last: bool,
+    search_keys: Vec<Option<Box<str>>>,
+    previous_query: String,
+    pending_enter: bool,
+    input_focus: Option<egui::Id>,
+    any: bool,
+    rules: Vec<(String, String)>,
     initial: Vec<bool>,
     rows: Vec<usize>,
     visible: Vec<Entry>,
@@ -20,18 +153,56 @@ pub(crate) struct FilterList {
     selected: usize,
     focused: Option<(egui::Id, usize)>,
     revision: u64,
+    snapshot: std::sync::Weak<gridcraft_engine::model::Workbook>,
+    full: Option<Vec<FilterChoice>>,
 }
 
 impl FilterList {
     fn search(&mut self, checks: &mut [FilterChoice], needle: &str) {
-        self.rows.clear();
+        let mut old_rows = std::mem::take(&mut self.rows);
         self.selected = 0;
         self.focused = None;
-        for (i, (choice, &initial)) in checks.iter_mut().zip(&self.initial).enumerate() {
-            choice.checked = if needle.is_empty() { initial } else { filter_search_matches(&choice.label, needle) };
-            if needle.is_empty() || choice.checked {
-                self.rows.push(i);
-                self.selected += usize::from(choice.checked);
+        let plain = !needle.is_empty() && !needle.contains(['*', '?']);
+        let compact = if plain { needle.replace(char::is_whitespace, "") } else { String::new() };
+        if plain && self.search_keys.len() != checks.len() {
+            // Numeric and plain lowercase ASCII labels are already search keys.
+            self.search_keys = checks
+                .iter()
+                .map(|c| {
+                    if c.label.bytes().all(|b| b.is_ascii_graphic() && !b.is_ascii_uppercase()) {
+                        None
+                    } else {
+                        let mut key = c.label.to_lowercase();
+                        key.retain(|ch| !ch.is_whitespace());
+                        Some(key.into_boxed_str())
+                    }
+                })
+                .collect();
+        }
+        let narrow = plain && !self.previous_query.is_empty() && compact.starts_with(&self.previous_query) && self.search_keys.len() == checks.len();
+        self.previous_query.clone_from(&compact);
+        if narrow {
+            old_rows.retain(|&i| {
+                checks[i].checked = self.search_keys[i].as_deref().unwrap_or(&checks[i].label).contains(&compact);
+                checks[i].checked
+            });
+            self.selected = old_rows.len();
+            self.rows = old_rows;
+        } else {
+            old_rows.clear();
+            self.rows = old_rows;
+            for (i, (choice, &initial)) in checks.iter_mut().zip(&self.initial).enumerate() {
+                choice.checked = if needle.is_empty() {
+                    initial
+                } else if plain {
+                    self.search_keys[i].as_deref().unwrap_or(&choice.label).contains(&compact)
+                } else {
+                    filter_search_matches(&choice.label, needle)
+                };
+                if needle.is_empty() || choice.checked {
+                    self.rows.push(i);
+                    self.selected += usize::from(choice.checked);
+                }
             }
         }
         self.expanded.clear();
@@ -39,7 +210,9 @@ impl FilterList {
             self.rows.sort_by_key(|&i| (checks[i].date.is_none(), checks[i].date));
             self.rebuild_tree(checks);
         } else {
-            self.visible = self.rows.iter().copied().map(Entry::Value).collect();
+            // Only grouped dates need a second list. Flat lists project the
+            // visible viewport directly from the matching row indexes.
+            self.visible.clear();
         }
     }
 
@@ -97,13 +270,14 @@ impl FilterList {
     fn show(&mut self, ui: &mut egui::Ui, checks: &mut [FilterChoice], reset_scroll: bool) {
         let height = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Button));
         let mut area = egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]);
+        let len = if self.visible.is_empty() { self.rows.len() } else { self.visible.len() };
         let target = self.focused.take().and_then(|(id, index)| {
             if !ui.memory(|m| m.has_focus(id)) {
                 return None;
             }
             ui.input_mut(|i| {
                 if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
-                    Some(index.saturating_add(1).min(self.visible.len().saturating_sub(1)))
+                    Some(index.saturating_add(1).min(len.saturating_sub(1)))
                 } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
                     Some(index.saturating_sub(1))
                 } else {
@@ -118,10 +292,18 @@ impl FilterList {
         }
         let mut toggle = None;
         let mut date_changed = false;
-        area.show_rows(ui, height, self.visible.len(), |ui, rows| {
+        area.show_rows(ui, height, len, |ui, rows| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             for row in rows {
-                let Some(entry) = self.visible.get(row) else { continue };
+                let flat;
+                let entry = if self.visible.is_empty() {
+                    let Some(&index) = self.rows.get(row) else { continue };
+                    flat = Entry::Value(index);
+                    &flat
+                } else {
+                    let Some(entry) = self.visible.get(row) else { continue };
+                    entry
+                };
                 let count = match entry {
                     Entry::Value(i) => checks[*i].count,
                     Entry::Group(_, _, n, _) => *n,
@@ -207,6 +389,48 @@ impl FilterList {
 }
 
 #[test]
+fn narrowing_and_replacing_filter_queries_recompute_selection() {
+    let mut checks = ["Москва", "М о ре", "Киев", "123", "1 2A"].map(|label| FilterChoice {
+        label: label.to_owned(),
+        date: None,
+        count: 1,
+        identity: None,
+        value: None,
+        checked: label == "Киев",
+    });
+    let mut list = FilterList { initial: checks.iter().map(|c| c.checked).collect(), ..Default::default() };
+    for (query, expected) in [
+        ("мо", vec![0, 1]),
+        ("мос", vec![0]),
+        ("мо", vec![0, 1]),
+        ("*к*", vec![0, 2]),
+        ("12", vec![3, 4]),
+        ("123", vec![3]),
+        ("12a", vec![4]),
+        ("", vec![2]),
+    ] {
+        list.search(&mut checks, query);
+        assert_eq!(list.selected, expected.len());
+        assert_eq!(checks.iter().enumerate().filter_map(|(i, c)| c.checked.then_some(i)).collect::<Vec<_>>(), expected);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pending_choices_are_discarded_when_workbook_changes() {
+    let mut s = gridcraft_engine::Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range":"A1","values":[["Header"],["X"]]})).unwrap();
+    s.execute("data.filter", json!({"range":"A1:A5001"})).unwrap();
+    let mut cache = FilterCache::default();
+    assert!(cache.get(&s.active().unwrap().wb, 0, 0, crate::i18n::Language::En).is_none());
+    let flag = cache.preparing.as_ref().unwrap().cancel.clone();
+    s.execute("range.setValues", json!({"range":"A2","values":[["Y"]]})).unwrap();
+    let _ = cache.get(&s.active().unwrap().wb, 0, 0, crate::i18n::Language::En);
+    assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+#[test]
 fn date_tree_preserves_checked_identities_and_counts_after_search() {
     let mut checks = [(2025, 2, 1), (2024, 1, 1), (2024, 1, 2)].map(|date| FilterChoice {
         label: format!("{}-{}-{}", date.0, date.1, date.2),
@@ -230,7 +454,27 @@ fn date_tree_preserves_checked_identities_and_counts_after_search() {
 
 /// Draws the filter-header popup: sort, search/select-all, apply/clear, a lazily installed table autofilter, new-open search focus and dismissal.
 pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_open: bool) {
-    let Some((col, row, at)) = app.grid.filter_menu else { return };
+    let Some((col, row, at)) = app.grid.filter_menu else {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(doc) = app.session.active() {
+            let sheet = doc.wb.active_sheet();
+            let cache = &mut app.grid.filter_cache;
+            if !cache.snapshot.ptr_eq(&std::sync::Arc::downgrade(&doc.wb)) || cache.warmed != Some((doc.uid, sheet)) {
+                cache.cancel();
+            }
+            // Avoid speculative million-row scans and contention with opening recalculation.
+            if cache.warmed != Some((doc.uid, sheet))
+                && !doc.wb.opening_recalc
+                && let Some(af) = doc.wb.sheet(sheet).and_then(|s| s.autofilter.as_ref())
+                && (4097..=100001).contains(&af.range.height())
+            {
+                let col = doc.selection.active.col.clamp(af.range.start.col, af.range.end.col);
+                cache.warmed = Some((doc.uid, sheet));
+                let _ = cache.get(&doc.wb, sheet, col, crate::i18n::current(ui.ctx()));
+            }
+        }
+        return;
+    };
     let Some(d) = app.session.active() else { return };
     let si = d.wb.active_sheet();
     let Some(sh) = d.wb.sheet(si) else { return };
@@ -240,18 +484,10 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
     if sh.autofilter.is_none()
         && let Some(r) = table_range
     {
-        let _ = app.session.run("data.filter", json!({"range": r.a1()}));
-        let _ = app.session.run("data.filter", json!({"range": r.a1()}));
-        if let Some(sh2) = app.session.active().and_then(|d| d.wb.active()).map(|s| s.autofilter.is_some())
-            && !sh2
-        {
-            let d = app.session.active_mut();
-            if let Some(d) = d {
-                let wbm = Arc::make_mut(&mut d.wb);
-                if let Some(s) = wbm.sheet_mut(si) {
-                    s.autofilter = Some(gridcraft_engine::model::AutoFilter { range: r, criteria: vec![] });
-                }
-            }
+        if let Err(error) = app.session.run("data.filter", json!({"range": r.a1(), "ensureTable": true})) {
+            app.grid.filter_menu = None;
+            app.alert(error.to_string());
+            return;
         }
     }
     let Some(doc) = app.session.active() else { return };
@@ -261,8 +497,11 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
     let mut pending_filter = None;
     // Enter is the menu's OK, as in Excel: taken before the search box (which would only drop its
     // focus) and the value checkboxes (which would toggle) see it. A focused button keeps it as its click.
-    let on_button = ui.ctx().memory(|m| m.focused()).is_some_and(|f| app.grid.filter_buttons.contains(&f));
-    let enter = !on_button && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+    let focused = ui.ctx().memory(|m| m.focused());
+    let in_field = focused.is_some() && focused == app.grid.filter_list.input_focus;
+    let on_button = focused.is_some_and(|f| app.grid.filter_buttons.contains(&f));
+    let mut enter =
+        (in_field || (!on_button && !app.grid.filter_list.conditions)) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
     let mut close = false;
     let area = egui::Area::new(egui::Id::unique("filter_menu")).fixed_pos(at + vec2(-180.0, 10.0)).order(egui::Order::Foreground);
     let response = area.show(ui.ctx(), |ui| {
@@ -281,21 +520,137 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
                 close = true;
             }
             ui.separator();
-            ui.label(egui::RichText::new(lang.tr("Filter")).strong());
             let mut list = std::mem::take(&mut app.grid.filter_list);
-            let fresh = app.grid.filter_checks.is_none();
-            let mut checks = app.grid.filter_checks.take().unwrap_or_else(|| {
-                let choices = gridcraft_engine::cmd::data::filter_choices_localized(&wb, si, col, tr);
-                list.initial = choices.iter().map(|c| c.checked).collect();
-                list.revision = revision;
-                choices
+            if list.rules.is_empty() {
+                use gridcraft_engine::model::FilterCriterion;
+                let current = sh
+                    .autofilter
+                    .as_ref()
+                    .and_then(|af| af.criteria.iter().find(|(offset, _)| af.range.start.col.checked_add(*offset) == Some(col)).map(|(_, c)| c));
+                match current {
+                    Some(FilterCriterion::Custom { a, b, and }) => {
+                        list.rules.extend(std::iter::once(a).chain(b.iter()).cloned());
+                        list.any = !and;
+                    }
+                    Some(FilterCriterion::Conditions { rules, and }) => {
+                        list.rules.clone_from(rules);
+                        list.any = !and;
+                    }
+                    _ => {}
+                }
+                list.conditions = !list.rules.is_empty();
+                while list.rules.len() < 2 {
+                    list.rules.push(("=".into(), String::new()));
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut list.conditions, false, lang.tr("Values"));
+                ui.selectable_value(&mut list.conditions, true, lang.tr("Conditions"));
             });
+            if list.conditions {
+                list.pending_enter = false;
+                app.grid.filter_cache.cancel();
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut list.any, false, lang.tr("AND (all)"));
+                    ui.selectable_value(&mut list.any, true, lang.tr("OR (any)"));
+                });
+                ui.small(lang.tr("Example: *text* matches part of a value"));
+                let mut remove = None;
+                let focus = std::mem::take(&mut list.focus_last).then(|| list.rules.len() - 1);
+                let height = (ui.ctx().content_rect().height() - 280.).clamp(90., 280.);
+                egui::ScrollArea::vertical().id_salt("condition_rows").max_height(height).show(ui, |ui| {
+                    for (i, (op, value)) in list.rules.iter_mut().enumerate() {
+                        ui.push_id(i, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.;
+                                for (code, label) in [("=", "="), ("<>", "≠"), (">", ">"), (">=", "≥"), ("<", "<"), ("<=", "≤")] {
+                                    if ui.selectable_label(op == code, label).clicked() {
+                                        *op = code.into();
+                                    }
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                let label = format!("{} {}", lang.tr("Condition value"), i + 1);
+                                let field = ui
+                                    .add(egui::TextEdit::singleline(value).hint_text(label.as_str()).desired_width(ui.available_width() - 44.))
+                                    .accessible_name(label);
+                                if field.has_focus() {
+                                    list.input_focus = Some(field.id);
+                                }
+                                enter |= field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if focus == Some(i) {
+                                    field.request_focus();
+                                    field.scroll_to_me(None);
+                                }
+                                if ui.button("×").accessible_name(lang.tr("Remove condition")).on_hover_text(lang.tr("Remove condition")).clicked() {
+                                    remove = Some(i);
+                                }
+                            });
+                        });
+                    }
+                });
+                if let Some(i) = remove {
+                    list.rules.remove(i);
+                    if list.rules.is_empty() {
+                        list.rules.push(("=".into(), String::new()));
+                    }
+                }
+                if ui.button(lang.tr("+ Add condition")).clicked() {
+                    list.rules.push(("=".into(), String::new()));
+                    list.focus_last = true;
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let clear = ui.button(lang.tr("Clear Filter"));
+                    let valid = list.rules.iter().any(|(_, v)| !v.trim().is_empty());
+                    let apply = ui.add_enabled(valid, egui::Button::new(lang.tr("Apply")));
+                    app.grid.filter_buttons = vec![ascending.id, descending.id, clear.id, apply.id];
+                    if clear.clicked() {
+                        pending_filter = Some(json!({"column": col_to_letters(col), "clear":true}));
+                        close = true;
+                    } else if valid && (apply.clicked() || enter) {
+                        let conditions: Vec<_> =
+                            list.rules.iter().filter(|(_, v)| !v.trim().is_empty()).map(|(op, v)| json!({"op":op,"value":v})).collect();
+                        pending_filter = Some(json!({"column":col_to_letters(col),"conditions":conditions,"and":!list.any}));
+                        close = true;
+                    }
+                });
+                app.grid.filter_list = list;
+                return;
+            }
             // A search narrows the list; Select All and Apply then only cover the matches.
             let mut search = app.grid.filter_search.clone();
             let field = ui.add(egui::TextEdit::singleline(&mut search).hint_text(lang.tr("Search")).desired_width(f32::INFINITY));
+            list.input_focus = Some(field.id);
+            enter |= field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if !was_open {
                 field.request_focus();
             }
+            let fresh = app.grid.filter_checks.is_none();
+            let mut checks = if let Some(checks) = app.grid.filter_checks.take() {
+                checks
+            } else {
+                if field.changed() || !list.snapshot.ptr_eq(&std::sync::Arc::downgrade(&wb)) {
+                    list.pending_enter = false;
+                }
+                list.snapshot = std::sync::Arc::downgrade(&wb);
+                let Some((choices, full)) = app.grid.filter_cache.get(&wb, si, col, lang) else {
+                    list.pending_enter |= enter;
+                    app.grid.filter_search = search;
+                    app.grid.filter_list = list;
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(lang.tr("Preparing worksheet data…"));
+                    });
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+                    return;
+                };
+                enter |= std::mem::take(&mut list.pending_enter);
+                list.full = full;
+                list.initial = choices.iter().map(|c| c.checked).collect();
+                list.revision = revision;
+                choices
+            };
             let needle = search.trim().to_lowercase();
             let changed = fresh || search != app.grid.filter_search;
             if changed {
@@ -324,6 +679,9 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
                 list.selected = if all { list.rows.len() } else { 0 };
                 list.refresh_groups(&checks);
             }
+            if list.rows.is_empty() && !needle.is_empty() {
+                ui.label(lang.tr("No matching values"));
+            }
             list.show(ui, &mut checks, changed);
             ui.separator();
             ui.horizontal(|ui| {
@@ -339,11 +697,8 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
                     let add = can_add && app.grid.filter_add;
                     // Without other criteria, the popup already contains the whole column.
                     // Reuse its identities instead of formatting and sorting every row again.
-                    let complete = revision == list.revision
-                        && sh
-                            .autofilter
-                            .as_ref()
-                            .is_some_and(|af| af.criteria.iter().all(|(offset, _)| af.range.start.col.checked_add(*offset) == Some(col)));
+                    let unchanged = revision == list.revision && list.snapshot.ptr_eq(&std::sync::Arc::downgrade(&wb));
+                    let complete = unchanged && list.full.is_none();
                     if complete {
                         if add {
                             for (choice, &initial) in checks.iter_mut().zip(&list.initial) {
@@ -354,7 +709,11 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
                         if add {
                             checks.retain(|c| c.checked);
                         }
-                        checks = gridcraft_engine::cmd::data::filter_choices_selection_localized(&wb, si, col, &checks, tr);
+                        checks = if unchanged && let Some(full) = list.full.take() {
+                            gridcraft_engine::cmd::data::merge_filter_choices(full, &checks)
+                        } else {
+                            gridcraft_engine::cmd::data::filter_choices_selection_localized(&wb, si, col, &checks, tr)
+                        };
                         if !add && !needle.is_empty() {
                             for c in &mut checks {
                                 c.checked &= filter_search_matches(&c.label, &needle);
@@ -371,6 +730,7 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
         });
     });
     if close || popup_dismissed(&response.response, was_open) {
+        app.grid.filter_cache.cancel();
         app.grid.filter_checks = None;
         app.grid.filter_list = Default::default();
         app.grid.filter_search.clear();
@@ -380,8 +740,44 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
     }
     drop(wb);
     if let Some(params) = pending_filter {
-        let _ = app.run("data.filterBy", params);
+        app.run_or_alert("data.filterBy", params);
     }
+}
+
+fn context_action(ui: &mut egui::Ui, id: &str, label: &str, width: f32) -> egui::Response {
+    use crate::icons::{Icon, button_icon};
+    let icon = match id {
+        "edit.cut" => Icon::Cut,
+        "edit.copy" => Icon::Copy,
+        "edit.copyMarkdown" => Icon::Table,
+        "edit.paste" => Icon::Paste,
+        "ui:pasteSpecial" => Icon::Brush,
+        "ui:pasteData" => Icon::TextColumns,
+        "ui:insertPaste" | "home.insertCopiedCells" => Icon::Duplicates,
+        "ui:insertCells" => Icon::Insert,
+        "ui:deleteCells" => Icon::Delete,
+        "edit.clearContents" | "edit.clearHyperlinks" => Icon::Eraser,
+        "ui:filterValue" => Icon::Filter,
+        "data.sortAscending" => Icon::SortAsc,
+        "data.sortDescending" => Icon::SortDesc,
+        "pivot.showDetails" => Icon::PivotTable,
+        "ui:newComment" => Icon::Comment,
+        "ui:newNote" => Icon::Note,
+        "ui:formatCells" => Icon::Format,
+        "ui:pickList" => Icon::SheetList,
+        "ui:defineName" => Icon::Name,
+        "ui:insertLink" | "ui:openLink" => Icon::Link,
+        "home.insertRows" | "home.deleteRows" => Icon::EditRow { insert: id == "home.insertRows" },
+        "home.insertColumns" | "home.deleteColumns" => Icon::EditColumn { insert: id == "home.insertColumns" },
+        "ui:rowHeight" | "home.autofitRowHeight" => Icon::RowHeight { auto: id == "home.autofitRowHeight" },
+        "ui:columnWidth" | "home.autofitColumnWidth" => Icon::ColumnWidth { auto: id == "home.autofitColumnWidth" },
+        "home.hideRows" | "home.unhideRows" => Icon::RowVisibility { show: id == "home.unhideRows" },
+        "home.hideColumns" | "home.unhideColumns" => Icon::ColumnVisibility { show: id == "home.unhideColumns" },
+        "data.group" => Icon::Group,
+        _ => Icon::Gridlines,
+    };
+    let side = 16.;
+    ui.add(egui::Button::new((button_icon(icon, side), label)).frame_when_inactive(false).min_size(vec2(width, side + 4.))).accessible_name(label)
 }
 
 /// Draws and dispatches the cell context menu, including Show Details when offered, clipboard and insert/format actions; closes on Esc or an outside press.
@@ -390,7 +786,9 @@ pub(super) fn context_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
     let mut close = false;
     let resp = egui::Area::new(egui::Id::unique("cell_context")).fixed_pos(at).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
-            ui.set_min_width(200.0);
+            ui.set_min_width(190.0);
+            ui.spacing_mut().item_spacing.y = 1.;
+            ui.spacing_mut().interact_size.y = 21.;
             let insert_copied = insert_copied_item(app);
             // On a cell with a link Excel offers to edit, open or remove it (#2120).
             let link =
@@ -444,7 +842,7 @@ pub(super) fn context_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
                     ui.separator();
                     continue;
                 }
-                if ui.add(egui::Button::new(lang.tr(label)).frame_when_inactive(false).min_size(vec2(190.0, 20.0))).clicked() {
+                if context_action(ui, id, lang.tr(label), 190.0).clicked() {
                     close = true;
                     match id {
                         "ui:pasteSpecial" => app.open_dialog("pasteSpecial", json!({})),
@@ -786,6 +1184,8 @@ pub(super) fn header_menu(app: &mut SheetApp, ui: &mut egui::Ui, was_open: bool)
     let response = egui::Area::new(egui::Id::unique("header_menu")).fixed_pos(at).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.set_min_width(190.0);
+            ui.spacing_mut().item_spacing.y = 1.;
+            ui.spacing_mut().interact_size.y = 21.;
             let insert_copied = insert_copied_item(app);
             let mut items: Vec<(&str, &str)> = if rows {
                 vec![
@@ -834,7 +1234,7 @@ pub(super) fn header_menu(app: &mut SheetApp, ui: &mut egui::Ui, was_open: bool)
                     ui.separator();
                     continue;
                 }
-                if ui.add(egui::Button::new(lang.tr(label)).frame_when_inactive(false).min_size(vec2(180.0, 20.0))).clicked() {
+                if context_action(ui, id, lang.tr(label), 180.0).clicked() {
                     close = true;
                     match id {
                         "ui:pasteSpecial" => app.open_dialog("pasteSpecial", json!({})),

@@ -342,6 +342,11 @@ pub struct LineInfo {
     #[serde(skip)]
     pub xlsx_width: Option<f64>,
     pub hidden: bool,
+    /// Whether the filter also hides this line. None for imported lines with unknown provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_hidden: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual_hidden: bool,
     pub outline: u8,
     pub collapsed: bool,
     pub style: Option<crate::style::StyleId>,
@@ -352,6 +357,17 @@ pub struct LineInfo {
 }
 
 impl LineInfo {
+    pub fn set_manual_hidden(&mut self, hidden: bool) {
+        self.manual_hidden = hidden;
+        self.hidden = hidden || self.filter_hidden == Some(true);
+        self.filter_hidden = self.hidden.then_some(self.filter_hidden.unwrap_or(false));
+    }
+
+    pub fn set_filter_hidden(&mut self, hidden: bool) {
+        self.hidden = hidden || self.manual_hidden;
+        self.filter_hidden = self.hidden.then_some(hidden);
+    }
+
     /// A size edit replaces the original file width, including edits that land on the same pixel.
     pub fn set_size(&mut self, size: Option<f32>) {
         self.size = size;

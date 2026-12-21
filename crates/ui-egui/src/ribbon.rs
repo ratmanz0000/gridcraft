@@ -142,7 +142,7 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let collapsed = app.ui.ribbon_collapsed;
     let separate = !app.chrome.title_bar;
-    let h = if separate { 34. } else { 0. } + if collapsed { 0. } else { 94. };
+    let h = if separate { 29. } else { 0. } + if collapsed { 0. } else { 80. };
     if CONTEXTUAL_TABS.contains(&app.ui.ribbon_tab.as_str()) && !contextual_tabs(app).contains(&app.ui.ribbon_tab.as_str()) {
         app.ui.ribbon_tab = "Home".to_string();
     }
@@ -151,10 +151,10 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
     }
     egui::Panel::top("ribbon")
         .exact_size(h)
-        .frame(egui::Frame::NONE.fill(t.window).inner_margin(egui::Margin { left: 10, right: 10, top: 0, bottom: 6 }))
+        .frame(egui::Frame::NONE.fill(t.window).inner_margin(egui::Margin { left: 6, right: 6, top: 0, bottom: 3 }))
         .show(ui, |ui| {
             if separate {
-                ui.horizontal(|ui| tab_strip(app, ui, 32.));
+                ui.horizontal(|ui| tab_strip(app, ui, 27.));
             }
             if collapsed {
                 return;
@@ -165,14 +165,18 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
             let left = ui.cursor().min.x;
             let screen = ui.ctx().content_rect();
             let fits = (screen.right() - left - (left - screen.left()).max(0.0)).max(0.0);
-            let card = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width().min(fits), 88.0));
+            let card = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width().min(fits), 77.0));
             ui.painter().rect_filled(card, 10.0, t.ribbon);
             ui.painter().rect_stroke(card, 10.0, Stroke::new(1.0, t.ribbon_border), StrokeKind::Inside);
-            let inner = card.shrink2(vec2(10.0, 6.0));
+            let inner = card.shrink2(vec2(6.0, 1.5));
             ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
                 // One scroll state per tab: a tab opened after scrolling another starts at its
                 // left edge, and a tab keeps its own offset while others are used.
                 let tab = app.ui.ribbon_tab.clone();
+                // Remember how much compaction Home needed at this width across tab switches.
+                let density_key = ui.scope_id().with("home_density");
+                let width = inner.width().floor() as i32;
+                let density = ui.ctx().data(|d| d.get_temp::<(i32, u8)>(density_key)).filter(|(w, _)| *w == width).map_or(0, |(_, level)| level);
                 let mut area = egui::ScrollArea::horizontal()
                     .id_salt(("ribbon_scroll", tab.as_str()))
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
@@ -186,9 +190,10 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                 }
                 let scroll = area.show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+                        ui.spacing_mut().item_spacing = vec2(2.0, 1.0);
+                        ui.spacing_mut().interact_size.y = 23.0;
                         match app.ui.ribbon_tab.as_str() {
-                            "Home" => home(app, ui),
+                            "Home" => home(app, ui, inner.width(), density),
                             "Insert" => insert(app, ui),
                             "Draw" => draw(app, ui),
                             "Page Layout" => page_layout(app, ui),
@@ -200,10 +205,14 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                             "Table Design" => table_design(app, ui),
                             "Chart Design" => chart_design(app, ui),
                             crate::paper_view::TAB => crate::paper_view::ribbon_tab(app, ui),
-                            _ => home(app, ui),
+                            _ => home(app, ui, inner.width(), density),
                         }
                     });
                 });
+                if tab == "Home" && density < 3 && scroll.content_size.x > scroll.inner_rect.width() + 0.5 {
+                    ui.ctx().data_mut(|d| d.insert_temp(density_key, (width, density + 1)));
+                    ui.ctx().request_repaint();
+                }
                 scroll_arrows(ui, &t, tab.as_str(), scroll);
             });
         });

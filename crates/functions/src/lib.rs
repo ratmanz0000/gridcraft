@@ -321,6 +321,32 @@ mod tests {
         assert_eq!(ev("VLOOKUP", vec![n(1.0), table, n(2.0)]), Value::Number(2.0));
     }
 
+    #[test]
+    fn calc_compatibility_functions() {
+        use crate::util::testutil::*;
+        let date = |y, m, d| Arg::val(ev("DATE", vec![n(y), n(m), n(d)]));
+        let leap = date(2024., 2., 29.);
+        assert_eq!(ev("DAYSINMONTH", vec![leap.clone()]), nv(29.));
+        assert_eq!(ev("DAYSINYEAR", vec![leap.clone()]), nv(366.));
+        assert_eq!(ev("ISLEAPYEAR", vec![leap.clone()]), Value::Bool(true));
+        assert_eq!(ev("WEEKSINYEAR", vec![date(2020., 1., 1.)]), nv(53.));
+        assert_eq!(ev("EASTERSUNDAY", vec![n(2024.)]), date(2024., 3., 31.).value);
+        for (name, start, end) in [
+            ("MONTHS", leap.clone(), date(2024., 3., 1.)),
+            ("YEARS", leap, date(2025., 1., 1.)),
+            ("WEEKS", date(2024., 3., 31.), date(2024., 4., 1.)),
+        ] {
+            assert_eq!(ev(name, vec![start.clone(), end.clone(), n(0.)]), nv(0.));
+            assert_eq!(ev(name, vec![start, end, n(1.)]), nv(1.));
+        }
+        assert_eq!(ev("ROT13", vec![t("Az Я")]), tv("Nm Я"));
+        assert_eq!(ev("COLOR", vec![n(1.), n(2.), n(3.), n(4.)]), nv(0x04010203u32 as f64));
+        assert_eq!(ev("RAWSUBTRACT", vec![n(1.), n(0.9), n(0.1)]), nv(1. - 0.9 - 0.1));
+        assert_eq!(ev("REGEX", vec![t("a1b2"), t("[0-9]")]), tv("1"));
+        assert_eq!(ev("REGEX", vec![t("a1b2"), t("[0-9]"), t("x")]), tv("axb2"));
+        assert_eq!(ev("REGEX", vec![t("a1b2"), t("[0-9]"), t("x"), t("g")]), tv("axbx"));
+    }
+
     /// #2162: REGEXREPLACE gives up on a too-long result while building it, and otherwise replaces
     /// as before (every match, `$n` groups).
     #[test]

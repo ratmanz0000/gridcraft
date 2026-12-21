@@ -63,6 +63,105 @@ fn file_exit_asks_before_quitting_and_cancel_keeps_the_workbook_open() {
 }
 
 #[test]
+fn ribbon_print_area_follows_the_saved_range_after_selection_changes() {
+    use serde_json::json;
+    let mut h = harness(Services::default());
+    h.state_mut().run("cell.set", json!({"cell":"A1","input":"Outside"})).unwrap();
+    h.state_mut().run("cell.set", json!({"cell":"C4","input":"Inside"})).unwrap();
+    h.state_mut().run("selection.set", json!({"range":"B2:D5"})).unwrap();
+    h.state_mut().ui.ribbon_tab = "Page Layout".into();
+    h.run_steps(4);
+    h.get_by_label("Print Area").click();
+    h.run_steps(3);
+    h.get_by_label("Set Print Area").click();
+    h.run_steps(3);
+    h.state_mut().run("selection.set", json!({"cell":"A1"})).unwrap();
+    let preview = h.state_mut().session.execute("file.printPreview", json!({"sheets":"active"})).unwrap();
+    assert_eq!(preview["pageList"][0]["range"], "B2:D5");
+    h.state_mut().run("ui.backstage", json!({"page":"print"})).unwrap();
+    h.run_steps(4);
+    assert!(h.query_all_by_label("Cells").any(|n| n.value().as_deref() == Some("B2:D5")));
+}
+
+#[test]
+fn print_preview_zoom_pan_and_fit_leave_print_settings_intact() {
+    use egui::{Event, Key, Modifiers, Shape, vec2};
+    use serde_json::json;
+    let mut h = harness(Services::default());
+    h.state_mut().run("cell.set", json!({"cell":"A1","input":"Paper"})).unwrap();
+    h.state_mut().run("pageLayout.pageSetup", json!({"paper":"A4"})).unwrap();
+    let before = h.state().session.doc().unwrap().wb.active().unwrap().print.clone();
+    h.state_mut().run("ui.backstage", json!({"page":"print"})).unwrap();
+    h.run_steps(4);
+    let paper = |h: &egui_kittest::Harness<'static, SheetApp>| {
+        h.output()
+            .shapes
+            .iter()
+            .find_map(|s| {
+                let Shape::Rect(r) = &s.shape else { return None };
+                (r.rect.width() > 100. && (r.rect.aspect_ratio() - 210. / 297.).abs() < 0.01 && r.stroke.width > 0.).then_some(r.rect)
+            })
+            .expect("paper outline")
+    };
+    let start = paper(&h);
+    let focus = start.center() + vec2(0., 20.);
+    h.input_mut().events.extend([Event::PointerMoved(focus), Event::Zoom(2.)]);
+    h.run_steps(3);
+    let enlarged = paper(&h);
+    assert!(enlarged.height() > start.height() * 1.9);
+    assert!(((focus - enlarged.center()).y - 40.).abs() < 4.);
+    h.key_press(Key::ArrowDown);
+    h.run_steps(3);
+    assert!(paper(&h).top() < enlarged.top());
+    let scrolled = paper(&h);
+    let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let end = focus + vec2(0., 36.);
+    h.input_mut().events.push(button(focus, true));
+    h.run_steps(1);
+    h.input_mut().events.push(Event::PointerMoved(end));
+    h.run_steps(2);
+    h.input_mut().events.push(button(end, false));
+    h.run_steps(2);
+    assert!(paper(&h).top() > scrolled.top());
+    for pressed in [true, false] {
+        h.input_mut().events.push(Event::Key { key: Key::Num0, physical_key: None, pressed, repeat: false, modifiers: Modifiers::COMMAND });
+    }
+    h.run_steps(4);
+    assert!((paper(&h).size() - start.size()).length() < 1.);
+    h.input_mut().events.push(Event::ModifiersChanged(Modifiers::COMMAND));
+    h.input_mut().events.push(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        source: egui::MouseWheelSource::Unknown,
+        phase: egui::TouchPhase::Move,
+        delta: vec2(0., 2.),
+        modifiers: Modifiers::COMMAND,
+    });
+    h.run_steps(6);
+    assert!(paper(&h).height() > start.height());
+    assert_eq!(h.state().session.doc().unwrap().wb.active().unwrap().print, before);
+}
+
+#[test]
+fn print_preview_centres_the_complete_paper_after_rotation() {
+    use serde_json::json;
+    let mut h = harness(Services::default());
+    h.state_mut().run("cell.set", json!({"cell":"A1","input":"Paper"})).unwrap();
+    h.state_mut().run("ui.backstage", json!({"page":"print"})).unwrap();
+    for orientation in ["portrait", "landscape", "portrait"] {
+        h.state_mut().run("pageLayout.pageSetup", json!({"orientation":orientation,"paper":"A4"})).unwrap();
+        h.run_steps(4);
+        let (rect, clip) = h.output().shapes.iter().find_map(|s| {
+            let egui::Shape::Rect(r) = &s.shape else {return None};
+            let aspect = r.rect.width() / r.rect.height();
+            let expected = if orientation == "portrait" {210./297.} else {297./210.};
+            (r.rect.width() > 100. && (aspect - expected).abs() < 0.01 && r.stroke.width > 0.).then_some((r.rect,s.clip_rect))
+        }).expect("paper outline");
+        assert!(clip.contains_rect(rect), "{rect:?} in {clip:?}");
+        assert!((clip.center() - rect.center()).length() < 4., "{rect:?} in {clip:?}");
+    }
+}
+
+#[test]
 fn print_preview_draws_checkbox_cells_but_keeps_plain_booleans() {
     use egui::{Color32, Rect, Shape, pos2};
     use serde_json::json;
@@ -483,28 +582,8 @@ fn hosted_save_as_keeps_its_intent_after_loss_confirmation() {
     assert_eq!(files.lock().unwrap().as_slice(), &[true]);
 }
 
-/// Where the title bar's icon button for `name` is. Its icon has no text, so it is found by
-/// hovering along the title bar until its tooltip ("Save (⌘S)") shows.
-fn title_bar_button(h: &mut egui_kittest::Harness<'static, SheetApp>, name: &str) -> egui::Pos2 {
-    let autosave = h.get_by_label("AutoSave").rect();
-    let tip = format!("{name} (");
-    let mut x = autosave.right();
-    while x < autosave.right() + 300.0 {
-        let at = egui::pos2(x, autosave.center().y);
-        h.hover_at(at);
-        h.run_steps(3);
-        // The button's accessible label carries its tooltip, so the node found may be the button
-        // itself rather than a tooltip at the pointer: aim at the node.
-        if let Some(node) = h.query_by_label_contains(&tip) {
-            return node.rect().center();
-        }
-        x += 6.0;
-    }
-    panic!("no title bar button shows a {tip:?} tooltip");
-}
-
 #[test]
-fn the_title_bar_save_button_saves_the_cell_being_typed() {
+fn the_quick_access_save_button_saves_the_cell_being_typed() {
     // Regression test for #223: the title bar's Save button saved the file without the cell the
     // user was still typing in.
     let dir = std::env::temp_dir().join(format!("gridcraft-title-bar-save-{}", std::process::id()));
@@ -516,7 +595,7 @@ fn the_title_bar_save_button_saves_the_cell_being_typed() {
     h.input_mut().events.push(egui::Event::Text("123".into()));
     h.run_steps(2);
     assert!(h.state().editor.is_some());
-    let save = title_bar_button(&mut h, "Save");
+    let save = h.get_by_label("Save").rect().center();
     for pressed in [true, false] {
         h.input_mut().events.push(egui::Event::PointerButton {
             pos: save,

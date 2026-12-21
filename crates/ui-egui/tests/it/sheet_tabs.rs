@@ -1,5 +1,6 @@
 //! Overflowing worksheet tabs, exercised through their actual painted geometry and input.
 use egui::{Event, Modifiers, PointerButton, Rect, Shape, pos2, vec2};
+use egui_kittest::kittest::Queryable;
 use gridcraft_engine::Session;
 use gridcraft_ui_egui::SheetApp;
 use serde_json::json;
@@ -89,9 +90,7 @@ fn opening_and_activating_late_sheets_reveals_their_tabs() {
 #[test]
 fn navigation_arrows_reveal_the_selected_tab() {
     let mut h = harness(700.0, 0);
-    let (_, clip) = tab(&h, "Tab00").unwrap();
-    // The Next arrow sits left of the All Sheets button (24 px) and the 8 px gap before the tabs.
-    let next = pos2(clip.left() - 44.0, clip.center().y);
+    let next = h.get_by_label("Next sheet").rect().center();
     for _ in 0..29 {
         click(&mut h, next);
     }
@@ -105,7 +104,7 @@ fn navigation_arrows_reveal_the_selected_tab() {
 fn repeated_ctrl_click_on_the_arrow_reveals_the_active_edge_tab() {
     let mut h = harness(700.0, 0);
     let (_, clip) = tab(&h, "Tab00").unwrap();
-    let next = pos2(clip.left() - 44.0, clip.center().y);
+    let next = h.get_by_label("Next sheet").rect().center();
     ctrl_click(&mut h, next);
     assert_eq!(h.state().session.doc().unwrap().wb.active_sheet(), 29);
     assert_visible(&h, "Tab29");
@@ -134,7 +133,7 @@ fn repeated_ctrl_click_on_the_arrow_reveals_the_active_edge_tab() {
 fn repeated_ctrl_click_on_the_previous_arrow_reveals_the_first_tab() {
     let mut h = harness(700.0, 29);
     let (_, clip) = tab(&h, "Tab29").unwrap();
-    let prev = pos2(clip.left() - 68.0, clip.center().y);
+    let prev = h.get_by_label("Previous sheet").rect().center();
     ctrl_click(&mut h, prev);
     assert_eq!(h.state().session.doc().unwrap().wb.active_sheet(), 0);
     assert_visible(&h, "Tab00");
@@ -225,8 +224,8 @@ fn hidden_sheets_long_names_and_window_resize_keep_active_tab_visible() {
 #[test]
 fn new_sheet_button_stays_reachable_and_reveals_the_inserted_tab() {
     let mut h = harness(700.0, 29);
-    let (_, clip) = tab(&h, "Tab29").unwrap();
-    click(&mut h, pos2(clip.right() + 18.0, clip.center().y));
+    let plus = pos2(new_sheet_left(&h) + 13., h.get_by_label("Next sheet").rect().center().y);
+    click(&mut h, plus);
     let d = h.state().session.doc().unwrap();
     assert_eq!(d.wb.sheets.len(), 31);
     let name = d.wb.active().unwrap().name.clone();
@@ -301,8 +300,11 @@ fn new_sheet_button_follows_the_last_tab() {
     for width in [700.0, 1200.0] {
         let h = harness_with(width, 2, 1);
         let last = active_tab_rect(&h, "Tab01");
-        let plus = new_sheet_left(&h);
-        assert!(plus >= last.right() && plus - last.right() <= 12.0, "{width}: + at {plus}, last tab ends at {}", last.right());
+        let next = h.get_by_label("Next sheet").rect();
+        let gap = new_sheet_left(&h) - next.right();
+        assert!((0.0..=12.0).contains(&gap));
+        let plus = next.left();
+        assert!(plus >= last.right() && plus - last.right() <= 12.0, "{width}: Next at {plus}, last tab ends at {}", last.right());
     }
 }
 
@@ -312,7 +314,10 @@ fn overflowing_tabs_keep_their_share_and_the_new_sheet_button_after_it() {
         let h = harness(width, 0);
         let (_, viewport) = tab(&h, "Tab00").unwrap();
         assert!(viewport.width() <= width * 0.6, "{width}: the tab strip grew past its share: {viewport:?}");
-        let plus = new_sheet_left(&h);
-        assert!(plus >= viewport.right() && plus - viewport.right() <= 12.0, "{width}: + at {plus}, strip ends at {}", viewport.right());
+        let next = h.get_by_label("Next sheet").rect();
+        let gap = new_sheet_left(&h) - next.right();
+        assert!((0.0..=12.0).contains(&gap));
+        let plus = next.left();
+        assert!(plus >= viewport.right() && plus - viewport.right() <= 12.0, "{width}: Next at {plus}, strip ends at {}", viewport.right());
     }
 }
