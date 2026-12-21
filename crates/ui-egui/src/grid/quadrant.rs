@@ -445,7 +445,7 @@ fn paint_cell(q: &mut QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<
     let text_rect = Rect::from_min_max(rect.min, pos2((rect.right() - filter_space).max(rect.left()), rect.bottom()));
     let rect = &text_rect;
     let st = &lk.style;
-    let size = st.font.size * 96.0 / 72.0 * z;
+    let size = crate::fonts::cell_screen_size(st.font.size, z, p.ctx().pixels_per_point());
     let fam = theme::cell_family(&st.font.name, st.font.bold, st.font.italic);
     let font = FontId::new(size, fam);
     let slant = st.font.italic && crate::fonts::is_slanted(&st.font.name, st.font.bold);

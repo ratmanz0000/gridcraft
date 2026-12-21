@@ -156,6 +156,9 @@ pub struct UiState {
     /// [`INTERFACE_SCALE_MIN`]..=[`INTERFACE_SCALE_MAX`]; a malformed saved value reads as 100.
     #[serde(deserialize_with = "lenient_interface_scale")]
     pub interface_scale: u16,
+    /// Empty selects the default UI typeface. This is never stored in a workbook.
+    #[serde(default)]
+    pub interface_font: String,
 }
 
 pub const INTERFACE_SCALE_MIN: u16 = 75;
@@ -192,6 +195,7 @@ impl Default for UiState {
             keytip_invoke_next: None,
             language: i18n::Language::En,
             interface_scale: 100,
+            interface_font: String::new(),
         }
     }
 }
@@ -327,6 +331,7 @@ pub struct SheetApp {
     prepared_fonts: bool,
     /// Workbook fonts bound into the current font set; a change rebinds (installed fonts only).
     fonts_bound: Vec<String>,
+    interface_font_bound: String,
     /// The open workbooks' (uid, revision), folded, that `fonts_bound` was computed for, so the
     /// style tables are walked only when a workbook changes.
     fonts_seen: (u64, u64),

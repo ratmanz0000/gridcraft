@@ -889,14 +889,17 @@ pub(crate) fn filter_dropdown_blank(v: &Value) -> bool {
     filter_blank(v) || matches!(v, Value::Text(t) if t.trim().is_empty())
 }
 
-/// Excel grows an AutoFilter range when a value is entered in the row right below it, in one of its columns (#2342).
-/// A table's own filter is left to the table, and a row typed after a blank row does not count.
+/// Grow lists across gaps in a single column. Multi-column ranges only grow by an adjacent row.
+/// Tables manage their own filter bounds.
 /// A formula counts before it is calculated: this runs inside the edit, ahead of the recalc.
 pub(crate) fn grow_autofilter(sh: &mut Sheet, at: CellRef) {
     // The AutoFilter checks come first: they are cheap, and most sheets have none.
     let Some(af) = sh.autofilter.as_ref() else { return };
     let r = af.range;
-    if r.end.row.checked_add(1) != Some(at.row) || at.col < r.start.col || at.col > r.end.col || sh.tables.iter().any(|t| t.range == r) {
+    if at.row <= r.end.row || at.col < r.start.col || at.col > r.end.col || sh.tables.iter().any(|t| t.range == r) {
+        return;
+    }
+    if at.row > r.end.row + 1 && (r.width() != 1 || sh.tables.iter().any(|t| t.range.intersects(&RangeRef::new(r.start, at)))) {
         return;
     }
     if !sh.cells.get(at).is_some_and(|c| !filter_blank(&c.value) || c.formula.is_some()) {
@@ -1647,6 +1650,16 @@ mod unicode_filter_tests {
             let result = s.execute("data.filterBy", json!({"column":"A","conditions":rules,"and":and})).unwrap();
             assert_eq!(result["hiddenRows"], hidden);
         }
+    }
+
+    #[test]
+    fn one_column_filter_grows_after_a_gap() {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range":"A1","values":[["City"],["X"]]})).unwrap();
+        s.execute("data.filter", json!({})).unwrap();
+        s.execute("cell.set", json!({"cell":"A7","input":"Y"})).unwrap();
+        assert_eq!(s.execute("data.filterBy", json!({"column":"A","values":["Y"]})).unwrap()["hiddenRows"], 5);
     }
 
     #[test]

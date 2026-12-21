@@ -310,6 +310,7 @@ pub fn handle(app: &mut SheetApp, ctx: &egui::Context, method: &str, p: &Json) -
                     "Agents",
                     "{controlPort?: int, readRoot?: string, writeRoot?: string, whenAppClosed?: launch|headless|error} saves those settings → {settings, status, allowed, mcpFlag}",
                 ),
+                ("view.interfaceFont", "Interface Font", "{family: installed font name or empty string to reset}"),
                 ("view.interfaceScale", "Interface Size", "{percent: 75–200 | \"auto\"} (100 = auto; clamped)"),
                 ("ui.window.minimize", "Minimize Window", ""),
                 ("ui.window.maximize", "Maximize Window", "{on: bool}"),

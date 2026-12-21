@@ -194,7 +194,7 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                         ui.spacing_mut().interact_size.y = 23.0;
                         match app.ui.ribbon_tab.as_str() {
                             "Home" => home(app, ui, inner.width(), density),
-                            "Insert" => insert(app, ui),
+                            "Insert" => insert(app, ui, inner.width()),
                             "Draw" => draw(app, ui),
                             "Page Layout" => page_layout(app, ui),
                             "Formulas" => formulas(app, ui),

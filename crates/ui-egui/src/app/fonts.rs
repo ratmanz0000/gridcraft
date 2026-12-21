@@ -89,6 +89,7 @@ impl SheetApp {
         self.fonts_set = true;
         // The rebuilt set has no workbook fonts yet: bind them again once it is active.
         self.fonts_bound.clear();
+        self.interface_font_bound.clear();
         self.fonts_seen = (0, 0);
         self.fonts_han = Some(theme::HanOrder::of(self.ui.language));
         ctx.request_repaint();
@@ -99,15 +100,33 @@ impl SheetApp {
     /// (same one-frame cost as startup). Only when an open workbook changed.
     fn rebind_workbook_fonts(&mut self, ctx: &egui::Context) {
         let seen = self.fonts_key();
-        if seen == self.fonts_seen {
+        let changed = self.interface_font_bound != self.ui.interface_font;
+        if !changed && seen == self.fonts_seen {
             return;
         }
         let used = self.used_fonts();
         self.fonts_seen = seen;
-        if used == self.fonts_bound {
+        if !changed && used == self.fonts_bound {
             return;
         }
-        craft_ui::fonts::load(ctx, theme::font_definitions_with(self.ui.language, &used));
+        let mut defs = theme::font_definitions_with(self.ui.language, &used);
+        let family = &self.ui.interface_font;
+        if !family.is_empty() {
+            // Bind after the workbook roles so their fallback chains remain unchanged.
+            let faces = fonts::faces_of(family);
+            fonts::bind_faces(&mut defs, family, &faces);
+            use egui::FontFamily::{Name, Proportional};
+            for (target, bold) in [(Name(theme::UI.into()), false), (Name(theme::UI_BOLD.into()), true), (Proportional, false)] {
+                let role = Name(fonts::role_key(family, bold, false).into());
+                if let Some(key) = defs.families.get(&role).and_then(|chain| chain.first()).cloned() {
+                    let chain = defs.families.entry(target).or_default();
+                    chain.retain(|entry| entry != &key);
+                    chain.insert(0, key);
+                }
+            }
+        }
+        self.interface_font_bound.clone_from(family);
+        craft_ui::fonts::load(ctx, defs);
         self.fonts_bound = used;
         self.fonts_rebind = true;
         ctx.request_repaint();

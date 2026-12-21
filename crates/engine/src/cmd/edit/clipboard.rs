@@ -368,7 +368,7 @@ pub(super) fn paste(s: &mut Session, p: &Json) -> Result<Json> {
     if s.clipboard.is_none() {
         return Err(EngineError::Other("Nothing to paste.".into()));
     }
-    paste_special(s, &json!({"what": "all", "at": p.get("at").cloned().unwrap_or(Json::Null)}))
+    paste_special(s, &json!({"what": "all", "at": p.get("at"), "visibleOnly":p.get("visibleOnly")}))
 }
 
 /// Drag and drop (dragging the selection's border): moves `range` so its top-left cell lands on
@@ -446,11 +446,49 @@ fn apply_pasted_link_style(cx: &mut crate::cmd::Ctx<'_>, sheet: usize, at: CellR
     Ok(())
 }
 
+/// Physical row offsets for a logical clipboard block. The empty vector is the identity map.
+pub(super) fn paste_offsets(s: &Session, sheet: usize, at: CellRef, count: u32, visible: bool) -> Result<Vec<u32>> {
+    if !visible || count == 0 {
+        return Ok(Vec::new());
+    }
+    let sh = s.doc()?.wb.sheet(sheet).ok_or(EngineError::NoDocument)?;
+    let spans = sh.filter_row_spans();
+    if spans.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut offsets = Vec::new();
+    let mut next = 0;
+    for (&row, info) in sh.rows.range(at.row..) {
+        let gap = row - at.row;
+        if gap >= count + next {
+            break;
+        }
+        if !info.hidden || info.filter_hidden == Some(false) || !spans.iter().any(|&(a, b)| a <= row && row <= b) {
+            continue;
+        }
+        offsets.extend((offsets.len() as u32 + next)..gap);
+        next += 1;
+    }
+    if next == 0 {
+        return Ok(offsets);
+    }
+    if at.offset(i64::from(count + next) - 1, 0).is_none() {
+        return Err(EngineError::Other("Not enough visible rows for the paste.".into()));
+    }
+    offsets.extend((offsets.len() as u32 + next)..count + next);
+    Ok(offsets)
+}
+
 fn paste_text(s: &mut Session, p: &Json, text: &str) -> Result<Json> {
     let sheet = target_sheet(s, p)?;
     let at = cell_param_on(s, p, "at", sheet)?.unwrap_or(s.doc()?.selection.current().start);
     let rows: Vec<Vec<String>> = parse_tsv(text);
     let h = rows.len();
+    let offsets = paste_offsets(s, sheet, at, h as u32, p.get("visibleOnly").and_then(Json::as_bool) == Some(true))?;
+    let selection = s.doc()?.selection.current();
+    if p.get("at").is_none() && selection.height() > 1 && offsets.last().is_some_and(|&end| end >= selection.height()) {
+        return Err(EngineError::Other("Not enough visible rows for the paste.".into()));
+    }
     let w = rows.iter().map(Vec::len).max().unwrap_or(0);
     // The HTML flavour, when the host passed it: the number behind each cell's shown text. Read
     // only as far as the text's own shape, so spans in the markup can't expand without bound.
@@ -459,7 +497,7 @@ fn paste_text(s: &mut Session, p: &Json, text: &str) -> Result<Json> {
         cx.entry = true;
         for (ri, row) in rows.iter().enumerate() {
             for (ci, v) in row.iter().enumerate() {
-                let Some(c) = at.offset(ri as i64, ci as i64) else { continue };
+                let Some(c) = at.offset(offsets.get(ri).copied().map_or(ri as i64, i64::from), ci as i64) else { continue };
                 let mut cell = input_to_cell(v, sheet, c, &mut cx.wb).unwrap_or_else(|_| Some(Cell::value(Value::text(v.as_str()))));
                 let existing = cx.wb.sheet(sheet).and_then(|sh| sh.hyperlinks.get(&c));
                 let was_auto_pasted = existing.is_some_and(|link| link.auto_pasted);
@@ -486,11 +524,12 @@ fn paste_text(s: &mut Session, p: &Json, text: &str) -> Result<Json> {
                         sh.remove_cell(c);
                     }
                 }
+                crate::cmd::data::grow_autofilter(sh, c);
                 cx.touch(sheet, c);
             }
         }
         if h > 0 && w > 0 {
-            let end = at.offset_clamped(h as i64 - 1, w as i64 - 1);
+            let end = at.offset_clamped(offsets.last().copied().map_or(h as i64 - 1, i64::from), w as i64 - 1);
             *cx.sel = crate::Selection { active: at, anchor: at, ranges: vec![RangeRef::new(at, end)] };
         }
         Ok(())

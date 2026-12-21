@@ -6,6 +6,10 @@ use super::{
 impl SheetApp {
     /// Runs an engine command (or a UI command) and handles UI requests it makes.
     pub fn run(&mut self, id: &str, params: Json) -> Result<Json, String> {
+        let mut params = params;
+        if matches!(id, "edit.paste" | "edit.pasteSpecial") && (params.is_object() || params.is_null()) {
+            params["visibleOnly"] = Json::Bool(true);
+        }
         // All UI entry points share this boundary: remember a border preset only
         // after the engine accepts it. Without a preset, the engine uses "bottom".
         let border_preset =
@@ -343,6 +347,16 @@ impl SheetApp {
             "options.highlightActiveRow" => {
                 self.ui.highlight_active_row = p.get("on").and_then(Json::as_bool).unwrap_or(!self.ui.highlight_active_row);
                 Ok(json!({"on": self.ui.highlight_active_row}))
+            }
+            "view.interfaceFont" => {
+                let Some(family) = p.get("family").and_then(Json::as_str).map(str::trim) else {
+                    return Some(Err("missing family".into()));
+                };
+                if !family.is_empty() && crate::fonts::faces_of(family).is_empty() {
+                    return Some(Err(self.ui.language.tr("Font is not installed").to_owned()));
+                }
+                self.ui.interface_font = family.to_owned();
+                Ok(json!({"family": family}))
             }
             "view.interfaceScale" => {
                 // `{"percent": 125}` or `{"percent": "auto"}`; out-of-range values are clamped.

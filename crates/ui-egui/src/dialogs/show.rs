@@ -254,7 +254,7 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
                 "advancedFilter" => advanced_filter_form(app, ui, &mut d, &mut confirm, &mut open),
                 "insertFunction" => insert_function(app, ui, &mut d, &mut confirm),
                 "functionArguments" => function_arguments(app, ui, &mut d, &mut confirm, &mut open),
-                "find" => find(app, ui, &mut d),
+                "find" => find(app, ui, &mut d, &mut open),
                 "goTo" => go_to(app, ui, &mut d, &mut confirm),
                 "zoom" => zoom(ui, &mut d, &mut confirm, &mut open),
                 "sort" => sort(app, ui, &mut d, &mut confirm),

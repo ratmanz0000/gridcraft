@@ -57,16 +57,35 @@ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
         && !sel.is_full_cols()
         && !sel.is_full_rows()
         && area <= 4_000_000;
-    let (tiles_r, tiles_c) = if tile { ((sel.height() / h).max(1), (sel.width() / w).max(1)) } else { (1, 1) };
-    // A single cell or row repeated down a filtered selection skips the rows the filter hides; a
-    // taller block is pasted straight down, hidden rows included, as in Excel.
+    let visible = bool_param(p, "visibleOnly").unwrap_or(false) && !clip.cut && !matches!(what, What::ColumnWidths);
+    let selected_hidden =
+        if visible && !sel.is_single() && !sel.is_full_cols() && !sel.is_full_rows() && cell_param_on(s, p, "at", dest_sheet)?.is_none() {
+            s.doc()?.wb.sheet(dest_sheet).map(|sh| super::filtered_rows(sh, sel).len() as u32).unwrap_or(0)
+        } else {
+            0
+        };
+    let shown = sel.height() - selected_hidden;
+    let (tiles_r, tiles_c) = if selected_hidden > 0 {
+        if shown < h {
+            return Err(EngineError::Other("Not enough visible rows for the paste.".into()));
+        }
+        if shown % h == 0 && sel.width() % w == 0 && area <= 4_000_000 { (shown / h, sel.width() / w) } else { (1, 1) }
+    } else if tile {
+        ((sel.height() / h).max(1), (sel.width() / w).max(1))
+    } else {
+        (1, 1)
+    };
+    let offsets = super::clipboard::paste_offsets(s, dest_sheet, at, tiles_r * h, visible)?;
+    let physical = |r: u32| offsets.get(r as usize).copied().unwrap_or(r);
+    let last = i64::from(physical(tiles_r * h - 1));
     let skip_rows = match s.doc()?.wb.sheet(dest_sheet) {
-        Some(sh) if tile && h == 1 => super::filtered_rows(sh, sel),
+        Some(sh) if !offsets.is_empty() => super::filtered_rows(sh, RangeRef::new(at, at.offset_clamped(last, 0))),
+        Some(sh) if !visible && tile && h == 1 => super::filtered_rows(sh, sel),
         _ => Default::default(),
     };
     // Excel refuses a paste that would run off the sheet (whole columns pasted below row 1, whole
     // rows right of column A, a whole column transposed) instead of pasting part of it.
-    if at.offset(i64::from(tiles_r * h) - 1, i64::from(tiles_c * w) - 1).is_none() {
+    if at.offset(last, i64::from(tiles_c * w) - 1).is_none() {
         return Err(EngineError::Other("The copied cells don't fit here: paste them where the whole copied area fits on the sheet.".into()));
     }
     // Paste Link writes a formula into every cell, blank ones included, so it is the one paste
@@ -173,13 +192,20 @@ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
         // those cells join the visit. One scan of the whole pasted area sorts them by tile.
         let mut dest_held: std::collections::BTreeMap<(u32, u32), Vec<(u32, u32)>> = Default::default();
         if !link && !skip_cells {
-            let pasted = RangeRef::new(at, at.offset_clamped(i64::from(tiles_r * h) - 1, i64::from(tiles_c * w) - 1));
+            let pasted = RangeRef::new(at, at.offset_clamped(last, i64::from(tiles_c * w) - 1));
             let held =
                 cx.wb.sheet(dest_sheet).into_iter().flat_map(|sh| {
                     sh.cells.iter_range(pasted).map(|(c, _)| c).chain(sh.cell_pictures.keys().copied().filter(|c| pasted.contains(*c)))
                 });
             for d in held.collect::<Vec<_>>() {
                 let (dr, dc) = (d.row - at.row, d.col - at.col);
+                let dr = if offsets.is_empty() {
+                    dr
+                } else if let Ok(i) = offsets.binary_search(&dr) {
+                    i as u32
+                } else {
+                    continue;
+                };
                 let local = (dr % h, dc % w);
                 dest_held.entry((dr / h, dc / w)).or_default().push(if transpose { (local.1, local.0) } else { local });
             }
@@ -199,7 +225,7 @@ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
                 for &(r, c) in offsets {
                     let sc = CellRef::new(src.start.row + r, src.start.col + c);
                     let (dr, dc) = if transpose { (c, r) } else { (r, c) };
-                    let Some(dest) = at.offset((tr * h + dr) as i64, (tc * w + dc) as i64) else { continue };
+                    let Some(dest) = at.offset(i64::from(physical(tr * h + dr)), (tc * w + dc) as i64) else { continue };
                     if skip_rows.contains(&dest.row) {
                         continue;
                     }
@@ -401,6 +427,9 @@ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
                     }
                     if what != What::Comments {
                         sh.set_cell(dest, new);
+                        if !matches!(what, What::Formats | What::Validation | What::ColumnWidths) {
+                            crate::cmd::data::grow_autofilter(sh, dest);
+                        }
                     }
                     if let Some(picture) = new_picture {
                         sh.cell_pictures.insert(dest, picture);
@@ -409,10 +438,17 @@ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
                 }
             }
         }
-        let pasted = RangeRef::new(at, at.offset_clamped(i64::from(tiles_r * h) - 1, i64::from(tiles_c * w) - 1));
+        let pasted = RangeRef::new(at, at.offset_clamped(last, i64::from(tiles_c * w) - 1));
         // A cut takes its rules along itself (`move_cut_rules`, below).
         if !link && !cut_move && matches!(what, What::All | What::AllExceptBorders | What::Validation) {
-            paste_validations(cx, src_sheet, src, dest_sheet, pasted, PasteMode { transpose, skip_blanks, skip_rows: &skip_rows })?;
+            paste_validations(
+                cx,
+                src_sheet,
+                src,
+                dest_sheet,
+                pasted,
+                PasteMode { transpose, skip_blanks, skip_rows: &skip_rows, offsets: &offsets },
+            )?;
         }
         if what == What::ColumnWidths {
             // Each pasted column takes the width of the column copied to it (transposed, the
@@ -436,7 +472,11 @@ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
                 let dr = at.row as i64 - src.start.row as i64;
                 let dc = at.col as i64 - src.start.col as i64;
                 if let (Some(a), Some(b)) = (m.start.offset(dr, dc), m.end.offset(dr, dc)) {
-                    let nm = RangeRef::new(a, b);
+                    let mapped = |c: CellRef| CellRef::new(at.row + physical(c.row - at.row), c.col);
+                    let nm = RangeRef::new(mapped(a), mapped(b));
+                    if nm.height() != m.height() {
+                        return Err(EngineError::Other("Cannot merge across filtered rows.".into()));
+                    }
                     let sh = cx.sheet_mut(dest_sheet)?;
                     // A table can't hold merged cells (Excel removes the table on open): the
                     // cells are pasted there unmerged.
@@ -459,7 +499,7 @@ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
             rewrite_all_formulas(&mut cx.wb, &src_sheet_name, &e)?;
             cx.structural = true;
         }
-        let end = at.offset_clamped((tiles_r * h) as i64 - 1, (tiles_c * w) as i64 - 1);
+        let end = at.offset_clamped(last, (tiles_c * w) as i64 - 1);
         *cx.sel = crate::Selection { active: at, anchor: at, ranges: vec![RangeRef::new(at, end)] };
         Ok(())
     })?;
@@ -492,6 +532,7 @@ const MAX_PASTE_VALIDATION_RANGES: usize = 100_000;
 struct PasteMode<'a> {
     transpose: bool,
     skip_blanks: bool,
+    offsets: &'a [u32],
     skip_rows: &'a std::collections::BTreeSet<u32>,
 }
 
@@ -523,9 +564,10 @@ fn paste_validations(
     pasted: RangeRef,
     mode: PasteMode<'_>,
 ) -> Result<()> {
-    let PasteMode { transpose, skip_blanks, skip_rows } = mode;
+    let PasteMode { transpose, skip_blanks, skip_rows, offsets } = mode;
+    let physical = |r: u32| i64::from(offsets.get(r as usize).copied().unwrap_or(r));
     let (h, w) = if transpose { (src.width(), src.height()) } else { (src.height(), src.width()) };
-    let (tiles_r, tiles_c) = (pasted.height() / h.max(1), pasted.width() / w.max(1));
+    let (tiles_r, tiles_c) = ((if offsets.is_empty() { pasted.height() } else { offsets.len() as u32 }) / h.max(1), pasted.width() / w.max(1));
     let mut rules = Vec::new();
     // Under Skip Blanks the destination keeps its rule below a blank source cell that has none, so
     // only the destination of cells that hold something (and of the rules) is cleared. Nothing is
@@ -543,7 +585,7 @@ fn paste_validations(
             let (r, c) = if transpose { (c, r) } else { (r, c) };
             for tr in 0..tiles_r {
                 for tc in 0..tiles_c {
-                    if let Some(d) = pasted.start.offset(i64::from(tr * h + r), i64::from(tc * w + c))
+                    if let Some(d) = pasted.start.offset(physical(tr * h + r), i64::from(tc * w + c))
                         && !skip_rows.contains(&d.row)
                     {
                         cells.push((d.row, d.col));
@@ -597,13 +639,13 @@ fn paste_validations(
             }
             for tr in 0..tiles_r {
                 for tc in 0..tiles_c {
-                    let Some(origin) = pasted.start.offset(i64::from(tr * h), i64::from(tc * w)) else { continue };
+                    let Some(origin) = pasted.start.offset(0, i64::from(tc * w)) else { continue };
                     for p in &parts {
                         let (r0, c0) = (p.start.row - src.start.row, p.start.col - src.start.col);
                         let (r1, c1) = (p.end.row - src.start.row, p.end.col - src.start.col);
                         let ((r0, c0), (r1, c1)) = if transpose { ((c0, r0), (c1, r1)) } else { ((r0, c0), (r1, c1)) };
-                        let Some(a) = origin.offset(i64::from(r0), i64::from(c0)) else { continue };
-                        let b = origin.offset_clamped(i64::from(r1), i64::from(c1));
+                        let Some(a) = origin.offset(physical(tr * h + r0), i64::from(c0)) else { continue };
+                        let b = origin.offset_clamped(physical(tr * h + r1), i64::from(c1));
                         ranges.push(RangeRef::new(a, b));
                     }
                 }

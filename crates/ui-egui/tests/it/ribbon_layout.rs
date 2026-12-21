@@ -28,6 +28,18 @@ fn app_at(width: f32, tab: &str) -> Harness {
 }
 
 #[test]
+fn russian_insert_fits_desktop_widths() {
+    for width in [1024., 1280., 1440., 1536., 1920.] {
+        let mut h = app_at(width, "Insert");
+        h.state_mut().run("app.language.set", serde_json::json!({"language": "ru"})).unwrap();
+        h.run_steps(4);
+        let o = RibbonOverflow::get(&h.ctx);
+        assert!(!o.overflows(), "{width}: {} in {}", o.content, o.visible);
+        assert!(o.content_height <= o.visible_height + 0.5, "{width}: {} in {}", o.content_height, o.visible_height);
+    }
+}
+
+#[test]
 fn russian_home_fits_desktop_widths() {
     for width in [1280., 1440., 1536., 1920.] {
         let mut h = app_at(width, "Home");

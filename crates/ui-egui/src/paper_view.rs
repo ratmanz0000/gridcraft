@@ -883,7 +883,9 @@ pub fn ribbon_tab(app: &mut SheetApp, ui: &mut egui::Ui) {
     let (footer, kind) = (e.footer, e.kind);
     let (sheet_name, file) =
         app.session.active().map(|d| (d.wb.sheet(e.sheet).map(|s| s.name.clone()).unwrap_or_default(), d.display_title())).unwrap_or_default();
-    if big_button(ui, Icon::Normal, "Back to Sheet", "Save header and footer edits and return to Normal view", false).clicked() {
+    let done = big_button(ui, Icon::Check, "Back to Sheet", "Save header and footer edits and return to Normal view", false);
+    ui.painter().rect_stroke(done.rect.shrink(1.), 5., egui::Stroke::new(1.5, crate::theme::Tokens::get(ui.ctx()).accent), egui::StrokeKind::Inside);
+    if done.clicked() {
         commit(app);
         app.run_or_alert("view.normal", json!({}));
         return;

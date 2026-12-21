@@ -126,6 +126,32 @@ pub(super) fn view(app: &mut SheetApp, ui: &mut Ui) {
         }
     });
     sep(ui);
+    ui.vertical(|ui| {
+        let label = ui.label(egui::RichText::new(lang.tr("Interface font")).font(theme::ui_font(11.5)).color(t.text_dim));
+        let current = app.ui.interface_font.clone();
+        let default = lang.tr("Default typeface");
+        egui::ComboBox::from_id_salt("ui_interface_font")
+            .width(142.0)
+            .truncate()
+            .selected_text(if current.is_empty() { default } else { &current })
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(current.is_empty(), default).clicked() {
+                    act(app, "view.interfaceFont", json!({"family": ""}));
+                }
+                if crate::fonts::scan_done() {
+                    let mut families: Vec<_> = crate::fonts::catalog().iter().map(|face| face.family.as_str()).collect();
+                    families.sort_unstable();
+                    families.dedup();
+                    for family in families {
+                        if ui.selectable_label(current == family, family).clicked() {
+                            act(app, "view.interfaceFont", json!({"family": family}));
+                        }
+                    }
+                }
+            })
+            .response
+            .labelled_by(label.id);
+    });
     // Interface size (issue #230): scales the whole window on top of the desktop's scale.
     ui.vertical(|ui| {
         let label = ui.label(egui::RichText::new(lang.tr("Interface size")).font(theme::ui_font(11.5)).color(t.text_dim));
@@ -167,7 +193,7 @@ pub(super) fn view(app: &mut SheetApp, ui: &mut Ui) {
 /// choosing one brings it forward.
 fn switch_windows(app: &mut SheetApp, ui: &mut Ui) {
     let anchor = big_button(ui, Icon::Book, "Switch\nWindows", "Switch Windows", true);
-    anchor.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Switch Windows"));
+    anchor.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), app.ui.language.tr("Switch Windows")));
     control_keytip(app, ui, &anchor, "view.switchWindows");
     let forced = std::mem::take(&mut app.open_switch_windows) | invoke(app, "view.switchWindows");
     egui::Popup::menu(&anchor).open_memory(popup_command(forced, anchor.clicked())).show(|ui| {

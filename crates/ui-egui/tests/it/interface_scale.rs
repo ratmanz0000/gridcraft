@@ -5,6 +5,20 @@ use gridcraft_ui_egui::{SheetApp, UiState};
 use serde_json::json;
 
 #[test]
+fn interface_font_persists_and_can_be_reset_without_editing_the_workbook() {
+    let mut session = Session::new();
+    session.new_workbook();
+    let mut app = crate::common::app(session);
+    let revision = app.session.doc().unwrap().revision;
+    app.ui.interface_font = "Example family".into();
+    let saved: UiState = serde_json::from_str(&serde_json::to_string(&app.ui).unwrap()).unwrap();
+    assert_eq!(saved.interface_font, "Example family");
+    app.run("view.interfaceFont", json!({"family": ""})).unwrap();
+    assert!(app.ui.interface_font.is_empty());
+    assert_eq!(app.session.doc().unwrap().revision, revision);
+}
+
+#[test]
 /// Interface size applies and persists, clamps to 75-200, accepts `auto`, and rejects missing or non-numeric values.
 fn interface_size_applies_persists_and_clamps() {
     let mut session = Session::new();

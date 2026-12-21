@@ -157,7 +157,12 @@ pub(super) fn find(s: &mut Session, p: &Json) -> Result<Json> {
     // Next hit after the active cell.
     let cur = (d.wb.active_sheet(), d.selection.active);
     let key = |si: usize, c: CellRef| if by_cols { (si, c.col, c.row) } else { (si, c.row, c.col) };
-    let next = hits.iter().find(|(si, c, _)| key(*si, *c) > key(cur.0, cur.1)).or_else(|| hits.first()).cloned();
+    let next = if bool_param(p, "previous").unwrap_or(false) {
+        hits.iter().rev().find(|(si, c, _)| key(*si, *c) < key(cur.0, cur.1)).or_else(|| hits.last())
+    } else {
+        hits.iter().find(|(si, c, _)| key(*si, *c) > key(cur.0, cur.1)).or_else(|| hits.first())
+    }
+    .cloned();
     let Some((si, c, t)) = next else { return Err(EngineError::Other("not found".into())) };
     let dd = s.doc_mut()?;
     dd.wb_switch_sheet(si);
@@ -194,7 +199,7 @@ pub(super) fn replace(s: &mut Session, p: &Json) -> Result<Json> {
     let active = s.doc()?.selection.active;
     let mut skipped = 0usize;
     let n = edit(s, |cx| {
-        let sheets: Vec<usize> = if workbook { (0..cx.wb.sheets.len()).collect() } else { vec![cx.wb.active_sheet()] };
+        let sheets: Vec<usize> = if workbook && all { (0..cx.wb.sheets.len()).collect() } else { vec![cx.wb.active_sheet()] };
         let mut n = 0;
         let mut total = 0usize;
         for si in sheets {
@@ -202,12 +207,12 @@ pub(super) fn replace(s: &mut Session, p: &Json) -> Result<Json> {
                 // A hidden formula's source is not searched: a count or error would reveal its text.
                 cx.wb
                     .sheet(si)
-                    .map(|sh| sh.cells.iter().filter(|(c, cell)| cell.formula.is_none() && cell.py.is_none() || !crate::display::formula_hidden(&cx.wb, sh, *c)).map(|(c, _)| (c, sh.input_text(c))).collect())
+                    .map(|sh| sh.cells.iter()
+                        .filter(|(c, _)| (all || *c == active) && selection.as_ref().is_none_or(|sel| sel.contains(*c)))
+                        .filter(|(c, cell)| cell.formula.is_none() && cell.py.is_none() || !crate::display::formula_hidden(&cx.wb, sh, *c))
+                        .map(|(c, _)| (c, sh.input_text(c))).collect())
                     .unwrap_or_default();
             for (c, text) in cells {
-                if (!all && c != active) || selection.as_ref().is_some_and(|sel| !sel.contains(c)) {
-                    continue;
-                }
                 if !matches(&text, &what, case, whole) {
                     continue;
                 }

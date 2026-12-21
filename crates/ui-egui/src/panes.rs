@@ -31,7 +31,7 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                 "formatChart" => "Format Chart Area",
                 _ => "",
             };
-            ui.label(egui::RichText::new(title).font(theme::ui_bold(15.0)));
+            ui.label(egui::RichText::new(app.ui.language.tr(title)).font(theme::ui_bold(15.0)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if crate::widgets::icon_button(ui, crate::icons::Icon::Close, t.text_dim, "Close", vec2(22.0, 22.0)).clicked() {
                     if pane == "comments" {
@@ -54,12 +54,14 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
 
 /// Lists comments and replies, links each to its cell, and runs delete/resolve/reopen/reply commands.
 fn comments(app: &mut SheetApp, ui: &mut Ui) {
+    use crate::icons::Icon;
+    let lang = app.ui.language;
     let Some(d) = app.session.active() else { return };
     let Some(sh) = d.wb.active() else { return };
     let sheet_key = (d.uid, sh.uid.get());
     let list: Vec<(String, gridcraft_engine::model::Comment)> = sh.comments.iter().map(|(c, m)| (c.a1(), m.clone())).collect();
     if list.is_empty() {
-        ui.label(egui::RichText::new("No comments on this sheet yet. Select a cell and choose New Comment.").italics());
+        ui.label(egui::RichText::new(lang.tr("No comments on this sheet yet. Select a cell and choose New Comment.")).italics());
     }
     let t = crate::theme::Tokens::get(ui.ctx());
     for (cell, c) in list {
@@ -78,7 +80,7 @@ fn comments(app: &mut SheetApp, ui: &mut Ui) {
                         }
                         ui.label(egui::RichText::new(author).color(t.text_dim));
                         if resolved {
-                            ui.label(egui::RichText::new("Resolved").small().color(t.accent));
+                            ui.label(egui::RichText::new(lang.tr("Resolved")).small().color(t.accent));
                         }
                     });
                     ui.label(text);
@@ -107,12 +109,19 @@ fn comments(app: &mut SheetApp, ui: &mut Ui) {
                     let id = ui.make_persistent_id(("thread-controls", sheet_key, &cell));
                     let row = egui::UiBuilder::new().scope_id(id).layout(egui::Layout::right_to_left(egui::Align::Center));
                     ui.scope_builder(row, |ui| {
-                        let delete = ui.small_button("Delete").clicked();
-                        if ui.small_button(if c.resolved { "Reopen" } else { "Resolve" }).clicked() {
+                        let action = |ui: &mut egui::Ui, icon, label: &str| {
+                            let name = lang.tr(label);
+                            let button = crate::widgets::icon_button(ui, icon, t.text, label, vec2(24., 22.));
+                            button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
+                            button.clicked()
+                        };
+                        let delete = action(ui, Icon::Delete, "Delete");
+                        let (icon, label) = if c.resolved { (Icon::Undo, "Reopen") } else { (Icon::Check, "Resolve") };
+                        if action(ui, icon, label) {
                             app.run_or_alert("review.resolveComment", json!({"cell": cell, "resolved": !c.resolved}));
                         }
-                        let send = ui.small_button("Send").clicked();
-                        let r = ui.add(egui::TextEdit::singleline(&mut draft).hint_text("Reply…").desired_width(ui.available_width()));
+                        let send = action(ui, Icon::Share, "Send");
+                        let r = ui.add(egui::TextEdit::singleline(&mut draft).hint_text(lang.tr("Reply…")).desired_width(ui.available_width()));
                         if delete {
                             match app.run("review.deleteComment", json!({"cell": cell, "primaryOnly": true})) {
                                 // An earlier thread may now be primary at the same cell.

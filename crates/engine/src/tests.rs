@@ -7836,6 +7836,29 @@ fn precision_as_displayed_rounds_numbers_written_to_a_new_sheet() {
     assert!(rounded > 0, "the histogram's formatted cells should be rounded");
 }
 
+#[test]
+fn visible_paste_preserves_filtered_gaps() {
+    for mode in ["text", "all", "values"] {
+        let mut s = s();
+        s.execute("range.setValues", json!({"range":"A1","values":[["Key","Val"],["yes","a"],["no","protected"],["no","unchanged"],["yes","b"]]})).unwrap();
+        s.execute("data.filter", json!({"range":"A1:B5"})).unwrap();
+        s.execute("data.filterBy",json!({"column":"A","values":["yes"]})).unwrap();
+        s.execute("range.setValues",json!({"range":"D1","values":[["first"],["last"]]})).unwrap();
+        if mode!="text" {s.execute("edit.copy",json!({"range":"D1:D2"})).unwrap();}
+        s.execute("selection.set",json!({"range":if mode=="values"{"B2:B5"}else{"B2"}})).unwrap();
+        if mode=="values" {
+            s.execute("edit.pasteSpecial",json!({"what":"values","visibleOnly":true})).unwrap();
+        } else {
+            s.execute("edit.paste",json!({"text":"first\nlast","visibleOnly":true})).unwrap();
+        }
+        assert_eq!(v(&s,"B2"),Value::from("first"));
+        assert_eq!(v(&s,"B3"),Value::from("protected"));
+        assert_eq!(v(&s,"B4"),Value::from("unchanged"));
+        assert_eq!(v(&s,"B5"),Value::from("last"));
+        assert!(v(&s,"B6").is_empty());
+    }
+}
+
 /// #1101: repeating one cell or row down a filtered selection (paste, Ctrl+Enter, Fill Down) skips
 /// the rows the filter hides, as in Excel. A taller pasted block goes straight down, and rows
 /// hidden by hand are written, also as in Excel (each case measured in Excel for Microsoft 365).

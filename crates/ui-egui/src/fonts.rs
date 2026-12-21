@@ -550,11 +550,21 @@ pub fn bind_faces(fonts: &mut egui::FontDefinitions, family: &str, faces: &[Face
     bound
 }
 
-/// Keep the outline's natural proportions at fractional cell sizes. The grid
-/// still aligns the text origin to physical pixels, independently of hinting.
+/// Use the face's anti-aliased stem hints on the Windows pixel grid.
 pub(crate) fn configure_cell_face(face: &mut egui::FontData) {
     if cfg!(target_os = "windows") {
-        face.tweak.hinting = Some(false);
+        face.tweak.hinting = Some(true);
+    }
+}
+
+/// Use one isotropic size for layout and rasterization, including in the cell editor.
+/// Only round screen pixels; workbook point sizes and print metrics stay unchanged.
+pub(crate) fn cell_screen_size(points: f32, zoom: f32, pixels_per_point: f32) -> f32 {
+    let size = points * 96.0 / 72.0 * zoom;
+    if cfg!(target_os = "windows") && size * pixels_per_point >= 10.0 {
+        (size * pixels_per_point).round() / pixels_per_point
+    } else {
+        size
     }
 }
 

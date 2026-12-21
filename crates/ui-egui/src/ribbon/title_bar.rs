@@ -82,13 +82,18 @@ pub fn title_bar(app: &mut SheetApp, ui: &mut Ui) {
                 }
                 let share = icon_button(ui, Icon::Share, t.text_dim, "Share", vec2(26., ch)).accessible_name(lang.tr("Share"));
                 egui::Popup::menu(&share).show(|ui| {
-                    if ui.button(lang.tr("Export as PDF…")).clicked() {
+                    if ui.button((crate::icons::button_icon(Icon::ExportPdf, 16.), lang.tr("Export as PDF…"))).clicked() {
                         app.run_or_alert("file.exportPdf", json!({}));
                     }
                     for (label, fmt) in
                         [("Save a Copy as Excel Workbook (.xlsx)…", "xlsx"), ("Export as CSV…", "csv"), ("Export as Web Page (.html)…", "html")]
                     {
-                        if ui.button(lang.tr(label)).clicked() {
+                        let icon = match fmt {
+                            "xlsx" => Icon::Book,
+                            "csv" => Icon::TextColumns,
+                            _ => Icon::Link,
+                        };
+                        if ui.button((crate::icons::button_icon(icon, 16.), lang.tr(label))).clicked() {
                             app.open_dialog("saveCopy", json!({"format": fmt}));
                         }
                     }
@@ -147,18 +152,18 @@ pub(super) fn file_actions(app: &mut SheetApp, ui: &mut Ui, ch: f32) {
     }
     let more = icon_button(ui, Icon::More, t.text, "More commands", vec2(26.0, ch)).accessible_name(lang.tr("More commands"));
     egui::Popup::menu(&more).show(|ui| {
-        for (label, id) in [
-            ("New Workbook", "file.new"),
-            ("Open…", "file.open"),
-            ("Save As…", "file.saveAs"),
-            ("Sort A to Z", "data.sortAscending"),
-            ("Calculate Now", "formulas.calculateNow"),
+        for (label, id, icon) in [
+            ("New Workbook", "file.new", Icon::NewFile),
+            ("Open…", "file.open", Icon::Folder),
+            ("Save As…", "file.saveAs", Icon::Save),
+            ("Sort A to Z", "data.sortAscending", Icon::SortAsc),
+            ("Calculate Now", "formulas.calculateNow", Icon::Calc),
         ] {
-            if ui.button(lang.tr(label)).clicked() {
+            if ui.button((crate::icons::button_icon(icon, 16.), lang.tr(label))).clicked() {
                 app.run_or_alert(id, json!({}));
             }
         }
-        if ui.button(lang.tr("Print…")).clicked() {
+        if ui.button((crate::icons::button_icon(Icon::Print, 16.), lang.tr("Print…"))).clicked() {
             app.print_now(json!({}));
         }
     });

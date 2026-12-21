@@ -1204,6 +1204,24 @@ fn a_field_that_is_not_really_quoted_keeps_its_separators() {
     assert_eq!(parse_tsv(&hostile).first().map(Vec::len), Some(50_001));
 }
 
+#[test]
+fn find_previous_wraps_and_replace_one_only_changes_the_active_sheet() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("cell.set", json!({"cell":"A1","input":"pear"})).unwrap();
+    s.execute("home.insertSheet", json!({"before":1})).unwrap();
+    s.execute("range.setValues", json!({"range":"A1:B2","values":[["pear","pear"],["pear","fig"]]})).unwrap();
+    s.execute("selection.set", json!({"cell":"A1"})).unwrap();
+    let previous = json!({"what":"pear","previous":true,"byColumns":true});
+    assert_eq!(s.execute("edit.find", previous.clone()).unwrap()["cell"], "B1");
+    assert_eq!(s.execute("edit.find", previous).unwrap()["cell"], "A2");
+    s.execute("selection.set", json!({"cell":"A1"})).unwrap();
+    let r = s.execute("edit.replace", json!({"what":"pear","with":"apple","within":"workbook","all":false})).unwrap();
+    assert_eq!(r["replaced"], 1);
+    let all = s.execute("edit.find", json!({"what":"pear","all":true,"within":"workbook"})).unwrap();
+    assert_eq!(all["count"], 3);
+}
+
 /// `within: selection` searches only the selected cells, as Excel does with a range selected
 /// (#3224): Find All lists them, Find Next moves the active cell through them and keeps the range
 /// selected, and Replace changes only them.
