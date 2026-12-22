@@ -252,13 +252,14 @@ fn redo(s: &mut Session, p: &Json) -> Result<Json> {
 // ---------------------------------------------------------------- clear
 
 /// The rows of `range` an applied filter hides (rows hidden by hand are not among them).
-fn filtered_rows(sh: &gridcraft_model::Sheet, range: RangeRef) -> std::collections::BTreeSet<u32> {
+pub(super) fn filtered_rows(sh: &gridcraft_model::Sheet, range: RangeRef) -> std::collections::BTreeSet<u32> {
     let spans = sh.filter_row_spans();
     if spans.is_empty() {
         return Default::default();
     }
     let filtered = |row: u32| spans.iter().any(|&(first, last)| row >= first && row <= last);
-    sh.rows.range(range.start.row..=range.end.row)
+    sh.rows
+        .range(range.start.row..=range.end.row)
         .filter(|(r, info)| info.hidden && info.filter_hidden != Some(false) && filtered(**r))
         .map(|(r, _)| *r)
         .collect()
@@ -414,10 +415,21 @@ fn format_painter(s: &mut Session, p: &Json) -> Result<Json> {
             let rows = dest.is_full_rows() && !dest.is_full_cols();
             let cols = dest.is_full_cols() && !dest.is_full_rows();
             let src_full = (rows && src.is_full_rows()) || (cols && src.is_full_cols());
+            // Rows a filter hides keep their format, as with the ribbon's formatting commands.
+            let filtered = cx.wb.sheet(dest_sheet).map(|sh| filtered_rows(sh, dest)).unwrap_or_default();
             if rows || cols {
+                let old_cols: std::collections::BTreeMap<_, _> = cx
+                    .wb
+                    .sheet(dest_sheet)
+                    .filter(|_| cols && !filtered.is_empty())
+                    .map(|sh| sh.cols.iter().filter_map(|(&c, i)| i.style.map(|style| (c, style))).collect())
+                    .unwrap_or_default();
                 let (first, src_first, n) = if rows { (dest.start.row, src.start.row, h) } else { (dest.start.col, src.start.col, w) };
                 let lines = if rows { dest.start.row..=dest.end.row } else { dest.start.col..=dest.end.col };
                 for line in lines {
+                    if rows && filtered.contains(&line) {
+                        continue;
+                    }
                     let sl = src_first + (line - first) % n;
                     // The source cell for position `k` along the line.
                     let at = |k: u32| if rows { CellRef::new(sl, src.start.col + k % w) } else { CellRef::new(src.start.row + k % h, sl) };
@@ -455,16 +467,33 @@ fn format_painter(s: &mut Session, p: &Json) -> Result<Json> {
                     let sh = cx.sheet_mut(dest_sheet)?;
                     (if rows { &mut sh.rows } else { &mut sh.cols }).entry(line).or_default().style = line_style;
                     for c in cells {
+                        if filtered.contains(&c.row) {
+                            continue;
+                        }
                         let st = src_sheet.style_id(at(if rows { c.col } else { c.row }));
                         let st = if same { st } else { cx.wb.styles.intern(wb.styles.get(st).clone()) };
                         cx.sheet_mut(dest_sheet)?.set_style(c, st);
                         cx.touch(dest_sheet, c);
                     }
                 }
+                if cols && !filtered.is_empty() {
+                    let mut budget = 4_000_000usize;
+                    super::format::pin_filtered(
+                        cx,
+                        dest_sheet,
+                        &old_cols,
+                        &(dest.start.col..=dest.end.col).collect::<Vec<_>>(),
+                        &filtered.iter().copied().collect::<Vec<_>>(),
+                        |n| {
+                            budget = budget.checked_sub(n).ok_or_else(|| bad("format", "selection too large to format cell by cell"))?;
+                            Ok(())
+                        },
+                    )?;
+                }
                 *cx.sel = crate::Selection::range(dest);
                 return Ok(());
             }
-            for c in dest.iter().take(2_000_000) {
+            for c in dest.iter().take(2_000_000).filter(|c| !filtered.contains(&c.row)) {
                 let sc = CellRef::new(src.start.row + (c.row - dest.start.row) % h, src.start.col + (c.col - dest.start.col) % w);
                 let st = src_sheet.style_id(sc);
                 let st = if same { st } else { cx.wb.styles.intern(wb.styles.get(st).clone()) };

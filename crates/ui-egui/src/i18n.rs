@@ -25,6 +25,7 @@ mod pt_functions;
 mod ru_functions;
 mod ro;
 mod ru;
+mod ru_formats;
 mod sr;
 mod tr;
 mod uk;
@@ -58,6 +59,12 @@ pub enum Language {
 }
 
 impl Language {
+    pub(crate) fn format_locale(self) -> &'static crate::format_locale::FormatLocale {
+        match self {
+            Self::Ru => &ru_formats::FORMAT,
+            _ => &crate::format_locale::EN,
+        }
+    }
     pub const ALL: [Self; 19] = [
         Self::En,
         Self::Es,

@@ -91,6 +91,7 @@ pub struct Dialog {
     /// Save Workbook: the save the question holds back. Not in `values`, as for `link`.
     save: Option<crate::state::PendingSave>,
     pub(crate) focus_initialized: bool,
+    number_editor: format_cells::NumberEditor,
     /// The formula box that takes references clicked or dragged on the grid (New Formatting Rule).
     pick: Option<RefPick>,
     /// The linked cell's initial display text; unchanged text must not replace a number or formula.
@@ -293,6 +294,7 @@ impl Dialog {
             link: None,
             save: None,
             focus_initialized: false,
+            number_editor: Default::default(),
             pick: None,
             original_link_text: None,
             refs: ref_edit::RefBoxes::default(),
@@ -322,6 +324,7 @@ impl Dialog {
             link: None,
             save: None,
             focus_initialized: false,
+            number_editor: Default::default(),
             pick: None,
             original_link_text: None,
             refs: ref_edit::RefBoxes::default(),

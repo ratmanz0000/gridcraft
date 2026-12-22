@@ -272,7 +272,9 @@ pub(super) fn autofit_cols(s: &mut Session, p: &Json) -> Result<Json> {
 
 pub(super) fn autofit_rows(s: &mut Session, p: &Json) -> Result<Json> {
     let (si, lines) = line_targets(s, p, true)?;
+    let measure = s.wrapped_height.clone();
     edit(s, |cx| {
+        cx.wrapped_height = measure;
         for (a, b) in lines {
             let b = b.min(a + 100_000);
             if let Some(sh) = cx.wb.sheet_mut(si) {

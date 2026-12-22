@@ -1,0 +1,17 @@
+// Adapted from storytold/gridcraft PR #5136 (MIT OR Apache-2.0).
+//! Russian custom-format spellings, checked alongside localized number-format tests.
+
+pub(super) const FORMAT: crate::format_locale::FormatLocale = crate::format_locale::FormatLocale {
+    tokens: &[('d', 'д'), ('m', 'м'), ('y', 'г'), ('h', 'ч'), ('s', 'с')],
+    colors: &[
+        ("Black", "Черный"),
+        ("Blue", "Синий"),
+        ("Cyan", "Голубой"),
+        ("Green", "Зеленый"),
+        ("Magenta", "Пурпурный"),
+        ("Red", "Красный"),
+        ("White", "Белый"),
+        ("Yellow", "Желтый"),
+    ],
+    general: "Общий",
+};

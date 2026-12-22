@@ -384,6 +384,7 @@ pub struct Ctx<'a> {
     pub sel: &'a mut Selection,
     /// Rows whose automatic height should be recomputed (sheet, row).
     pub fit_rows: Vec<(usize, u32)>,
+    wrapped_height: Option<crate::WrappedHeight>,
     /// The command applied sheet protection itself (row/column inserts and deletes the
     /// protection allows), so cells it shifts aren't refused as edits of locked cells.
     pub protection_checked: bool,
@@ -435,6 +436,7 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
         filter_changed: false,
         sel: &mut sel,
         fit_rows: Vec::new(),
+        wrapped_height: None,
         protection_checked: false,
         edits: Vec::new(),
         rebuild_deps: false,
@@ -442,6 +444,7 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
         entry: false,
     };
     let r = f(&mut ctx)?;
+    let mut metrics = RowMetrics { measure: ctx.wrapped_height.take(), remaining: 2_000 };
     let Ctx { mut wb, mut changed, structural, blank_sheet_at, recalc_all, filter_changed, mut fit_rows, protection_checked, edits, rebuild_deps, grown, .. } = ctx;
     // Equations whose source changed (or that arrived without a layout, as from a paste) are
     // laid out here, so painting only ever reads the cache.
@@ -564,7 +567,7 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
             sweep = Some((si, MergeSweep::new(left)));
         }
         if let Some((_, sw)) = sweep.as_mut() {
-            fit_row_height(&mut wb, si, row, sw);
+            fit_row_with_metrics(&mut wb, si, row, sw, &mut metrics);
         }
     }
     if let Some(t0) = t0 {
@@ -927,6 +930,17 @@ impl MergeSweep {
 
 /// [`auto_row_height`] with the sheet's merges taken from `sweep`.
 pub(crate) fn fit_row_height(wb: &mut Workbook, si: usize, row: u32, sweep: &mut MergeSweep) {
+    fit_row_with_metrics(wb, si, row, sweep, &mut RowMetrics::default());
+}
+
+// Adapted from gridcraft #1927. Bound the galleys held for the frame on huge selections.
+#[derive(Default)]
+struct RowMetrics {
+    measure: Option<crate::WrappedHeight>,
+    remaining: usize,
+}
+
+fn fit_row_with_metrics(wb: &mut Workbook, si: usize, row: u32, sweep: &mut MergeSweep, metrics: &mut RowMetrics) {
     // Out of budget: the row keeps the height it has.
     if sweep.left() == 0 {
         return;
@@ -939,7 +953,7 @@ pub(crate) fn fit_row_height(wb: &mut Workbook, si: usize, row: u32, sweep: &mut
     // Fast path: rows of default-size, unwrapped content keep the default height.
     let plain = sh.cells.row(row, 0, gridcraft_core::MAX_COLS - 1).all(|(_, cell)| {
         let st = wb.styles.get(cell.style);
-        st.font.size <= gridcraft_model::DEFAULT_FONT_SIZE && !st.align.wrap
+        st.font.size <= gridcraft_model::DEFAULT_FONT_SIZE && !st.align.wrap && st.align.h != gridcraft_model::HAlign::Justify
     });
     if plain {
         if sh.rows.get(&row).is_some_and(|i| i.size.is_some())
@@ -981,8 +995,18 @@ pub(crate) fn fit_row_height(wb: &mut Workbook, si: usize, row: u32, sweep: &mut
         let mut lines = 1.0f32;
         if !cell.value.is_empty() || cell.formula.is_some() {
             // Each explicit line break starts a new line, and the column width can fold it further.
-            if st.align.wrap && crate::display::cell_can_wrap(wb, sh, at, &cell.value) {
+            if (st.align.wrap || st.align.h == gridcraft_model::HAlign::Justify) && crate::display::cell_can_wrap(wb, sh, at, &cell.value) {
                 let text = crate::display::cell_text(wb, sh, at);
+                if st.align.rotation == 0 && metrics.remaining > 0 && !text.is_empty()
+                    && let Some(measure) = &metrics.measure
+                {
+                    metrics.remaining -= 1;
+                    let width = (sh.col_width(c) - 5.0 - st.align.indent as f32 * 9.0 - sh.filter_button_space(at)).max(4.0);
+                    if let Some(h) = measure(&text, &st.font, width).filter(|h| h.is_finite() && *h > 0.0) {
+                        need = need.max((h + 6.0).ceil().max(line).min(546.0));
+                        continue;
+                    }
+                }
                 let w = sh.col_width(c).max(1.0) - 6.0;
                 lines = text.lines().map(|l| wrapped_line_count(l, w.max(1.0), size, st.font.bold)).sum::<f32>().max(1.0);
             }

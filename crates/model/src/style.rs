@@ -308,6 +308,47 @@ pub enum BorderStyle {
 }
 
 impl BorderStyle {
+    /// The line styles supported by both the command API and SpreadsheetML.
+    pub const ALL: [Self; 14] = [
+        Self::None,
+        Self::Thin,
+        Self::Medium,
+        Self::Thick,
+        Self::Dashed,
+        Self::Dotted,
+        Self::Double,
+        Self::Hair,
+        Self::MediumDashed,
+        Self::DashDot,
+        Self::MediumDashDot,
+        Self::DashDotDot,
+        Self::MediumDashDotDot,
+        Self::SlantDashDot,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Thin => "thin",
+            Self::Medium => "medium",
+            Self::Thick => "thick",
+            Self::Dashed => "dashed",
+            Self::Dotted => "dotted",
+            Self::Double => "double",
+            Self::Hair => "hair",
+            Self::MediumDashed => "mediumDashed",
+            Self::DashDot => "dashDot",
+            Self::MediumDashDot => "mediumDashDot",
+            Self::DashDotDot => "dashDotDot",
+            Self::MediumDashDotDot => "mediumDashDotDot",
+            Self::SlantDashDot => "slantDashDot",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|style| style.name() == name)
+    }
+
     pub fn width(&self) -> f32 {
         match self {
             BorderStyle::None => 0.0,

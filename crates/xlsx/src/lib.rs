@@ -56,6 +56,7 @@ pub use csv::{MAX_CSV_BYTES, decode_text, read_csv, read_csv_with_report, write_
 pub use fmla::GOOGLE_SHEETS_ADVISORY_PREFIX;
 pub use ods::read_ods;
 pub use package::MAX_PART;
+pub use xml::MAX_XML_NODES;
 pub use passthrough::{native_chart_sheet_omissions, native_workbook, rebase_links};
 pub use pivot_model::{
     ModelPivotColumn, ModelPivotDataType, ModelPivotFieldRef, ModelPivotFilter, ModelPivotLayout, ModelPivotMeasure, ModelPivotPartInfo,

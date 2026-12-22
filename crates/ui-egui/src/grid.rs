@@ -30,12 +30,17 @@ mod active_row;
 pub use active_row::active_row_band;
 mod baseline;
 mod cell_paint;
+pub(crate) mod pattern;
 
 /// The print preview's look of one cell, as the sheet shows it: fill and borders, with table
 /// styles and conditional formats applied.
 pub(crate) fn preview_paint_cell_fill(p: &Painter, wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, rect: Rect, cf: &mut CfCache) {
-    if let Some(fill) = cell_paint::look(wb, si, sh, c, cf).0.fill {
+    let (look, cf) = cell_paint::look(wb, si, sh, c, cf);
+    if let Some(fill) = look.fill {
         p.rect_filled(rect, 0.0, fill);
+        if cf.as_ref().is_none_or(|c| c.scale_fill.is_none()) {
+            pattern::paint(p, rect, &look.style.fill, &wb.theme);
+        }
     }
 }
 

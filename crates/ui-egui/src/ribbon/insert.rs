@@ -1,3 +1,4 @@
+mod symbols;
 use super::controls::{act, anchor_keytip, control_keytip, invoke, popup_command, sep};
 use super::{
     Icon, Sense, SheetApp, Stroke, StrokeKind, Tokens, Ui, big_button, big_split_button, icons, json, small_button, small_toggle_button, vec2,
@@ -311,77 +312,8 @@ pub(super) fn insert(app: &mut SheetApp, ui: &mut Ui, width: f32) {
     egui::Popup::menu(&sym)
         .open_memory(popup_command(forced, sym.clicked()))
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| symbols(app, ui));
-}
-
-fn symbols(app: &mut SheetApp, ui: &mut Ui) {
-    const GROUPS: &[(&str, &str)] = &[
-        ("Common symbols", "€£¥₽©®™±≠≤≥÷×∞µαβπΣΩ°•…→←↑↓✓★½¼"),
-        ("Punctuation", "«»‹›„“”‘’‚–—…•·†‡§¶№‰′″©®™"),
-        ("Currencies", "₽€$£¥¢₴₸₾₹₩₪₺₿¤"),
-        ("Math symbols", "±∓×÷−≠≈≡≤≥∞√∑∏∫∂∆∇∈∉∩∪⊂⊃∀∃∅°‰"),
-        ("Fractions", "¼½¾⅓⅔⅛⅜⅝⅞¹²³⁴⁵⁶⁷⁸⁹⁰₁₂₃₄₅₆₇₈₉₀"),
-        ("Arrows", "←↑→↓↔↕↖↗↘↙⇐⇑⇒⇓⇔↵"),
-        ("Greek", "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩαβγδεζηθικλμνξοπρςστυφχψω"),
-        ("Geometric shapes", "■□▲△▼▽◆◇○●◊★☆✓✔✗✘☐☑☒"),
-    ];
-    let lang = app.ui.language;
-    let id = egui::Id::unique("symbol-picker");
-    let (mut group, mut code, mut recent) = ui.ctx().data_mut(|d| d.get_temp::<(usize, String, String)>(id)).unwrap_or_default();
-    ui.set_width((ui.ctx().content_rect().width() - 32.).clamp(230., 380.));
-    ui.horizontal_wrapped(|ui| {
-        for (i, (name, _)) in GROUPS.iter().enumerate() {
-            ui.selectable_value(&mut group, i, lang.tr(name));
-        }
-    });
-    let mut pick = None;
-    let mut gallery = |ui: &mut Ui, chars: &str| {
-        ui.horizontal_wrapped(|ui| {
-            for ch in chars.chars() {
-                let tip = format!("{} · U+{:04X}", lang.tr("Insert"), ch as u32);
-                if crate::widgets::glyph_button(ui, ch, &tip).clicked() {
-                    pick = Some(ch);
-                }
-            }
-        });
-    };
-    ui.separator();
-    gallery(ui, GROUPS[group].1);
-    if !recent.is_empty() {
-        ui.separator();
-        ui.label(lang.tr("Recently used"));
-        gallery(ui, &recent);
-    }
-    ui.separator();
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Unicode");
-        let r = ui.add(egui::TextEdit::singleline(&mut code).desired_width(90.).hint_text("U+20BD").char_limit(8));
-        let value = code.trim().trim_start_matches("U+").trim_start_matches("u+");
-        let ch = u32::from_str_radix(value, 16).ok().and_then(char::from_u32).filter(|c| !c.is_control());
-        if ui.add_enabled(ch.is_some(), egui::Button::new(lang.tr("Insert"))).clicked()
-            || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && ch.is_some())
-        {
-            pick = ch;
-        }
-        if ch.is_none() && !code.is_empty() {
-            ui.label(lang.tr("Invalid code"));
-        }
-    });
-    if let Some(ch) = pick {
-        match app.run("insert.symbol", json!({"char":ch.to_string()})) {
-            Ok(_) => {
-                recent.retain(|c| c != ch);
-                recent.insert(0, ch);
-                recent = recent.chars().take(10).collect();
-                code.clear();
-                ui.close();
-            }
-            Err(e) => {
-                ui.label(e.to_string());
-            }
-        }
-    }
-    ui.ctx().data_mut(|d| d.insert_temp(id, (group, code, recent)));
+        .layout(egui::Layout::top_down(egui::Align::Min))
+        .show(|ui| symbols::show(app, ui, forced || sym.clicked()));
 }
 
 pub(super) fn draw(app: &mut SheetApp, ui: &mut Ui) {

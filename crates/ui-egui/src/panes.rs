@@ -332,8 +332,9 @@ fn format_chart(app: &mut SheetApp, ui: &mut Ui) {
                 ui.painter().rect_filled(r, 2.0, col);
                 ui.label(&name);
                 ui.label(egui::RichText::new(&s.values).small().color(crate::theme::Tokens::get(ui.ctx()).text_dim));
-                ui.menu_button("Fill…", |ui| {
-                    if let Some(c) = crate::widgets::color_palette_fixed(ui, &theme.colors, "Automatic") {
+                let fill = ui.button(crate::i18n::current(ui.ctx()).tr("Fill…"));
+                egui::Popup::menu(&fill).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                    if let Some(c) = crate::widgets::palette_for(ui, &theme.colors, "Automatic", Some(col)) {
                         app.run_or_alert(
                             "chart.formatSelection",
                             json!({"chart": id, "series": i, "color": if c == "none" { Json::Null } else { json!(c) }}),

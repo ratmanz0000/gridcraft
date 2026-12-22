@@ -1,7 +1,7 @@
 //! Renders the whole GridCraft window offscreen (wgpu, no window) to a PNG.
 //!
 //! `cargo run --release -p gridcraft-ui-egui --example snapshot -- [--sample sales] [--in file.xlsx]
-//!  [--size 1440x900] [--scale 2] [--cmd 'id={json}']... [--tab Insert] [--dark] [--language en|es|zh|ja|ko|ru|pt|de|cs|fr|tr]
+//!  [--size 1440x900] [--scale 2] [--cmd 'id={json}']... [--tab Insert] [--symbols] [--dark] [--language en|es|zh|ja|ko|ru|pt|de|cs|fr|tr]
 //!  [--pane name] [--object id] [--dialog 'name={json}'] [--quick-analysis formatting|charts|totals|tables|sparklines] [--refedit key=A1:B2] [--hf-edit header|footer] out.png`
 //!
 //! `--refedit key=range` collapses the open dialog to its reference box `key`, then selects
@@ -19,6 +19,7 @@ fn main() {
     let mut scale = 2.0f32;
     let mut cmds: Vec<String> = vec![];
     let mut tab = None;
+    let mut symbols = false;
     let mut dark = false;
     let mut pane: Option<String> = None;
     let mut chart: Option<u32> = None;
@@ -54,6 +55,10 @@ fn main() {
                 if let Some(c) = args.get(i) {
                     cmds.push(c.clone());
                 }
+            }
+            "--symbols" => {
+                tab = Some("Insert".into());
+                symbols = true;
             }
             "--tab" => {
                 i += 1;
@@ -160,6 +165,13 @@ fn main() {
     // The workbook's installed fonts bind once the font scan is done; frames past the first few
     // apply them, so the snapshot shows them as the app does.
     harness.run_steps(14);
+    if symbols {
+        use egui_kittest::kittest::Queryable as _;
+        let label = harness.state().ui.language.tr("Symbol");
+        harness.get_by_label(label).click();
+        harness.run_steps(6);
+        assert!(harness.query_by_label("€").is_some());
+    }
     if let Some((key, range)) = refedit.as_deref().and_then(|r| r.split_once('=')) {
         let app = harness.state_mut();
         if let Some(mut d) = app.dialog.take() {

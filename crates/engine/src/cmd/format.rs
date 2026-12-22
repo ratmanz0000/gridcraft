@@ -1,13 +1,25 @@
 //! Formatting: Home › Font, Alignment, Number, Styles, Cells › Format.
+//! Filter visibility and line borders adapted from storytold/gridcraft PRs #2859 and #2858.
 
-use gridcraft_core::{CellRef, RangeRef};
+use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef};
 use gridcraft_model::{BorderLine, BorderStyle, Borders, Color, Fill, HAlign, NumFmt, Style, StyleId, Theme, Underline, VAlign, VertAlign};
+use gridcraft_xlsx::MAX_XML_NODES;
 use serde_json::{Value as Json, json};
 
 use super::{
-    CommandSpec, EngineError, Result, Session, bad, bool_param, cmd, edit, f64_param, has_doc, ok, parse_lines, split_sheet, str_param,
+    CommandSpec, Ctx, EngineError, Result, Session, bad, bool_param, cmd, edit, f64_param, has_doc, ok, parse_lines, split_sheet, str_param,
     target_ranges, target_sheet,
 };
+
+/// A whole-row selection writes one `<row>` entry per selected row -- plus one cell per row for
+/// the presets whose left edge lands on each row's first cell -- so a selection larger than this
+/// would push the sheet part past the reader's element cap and a reload would drop content, the
+/// damage #2484 is about. It bounds each range's rows, and it bounds the first cells the whole
+/// selection materialises together against what the sheet already holds (see the projection in
+/// `borders`). Refused whole, before anything is applied, the way the cell-by-cell path's size
+/// guard refuses. (A whole-column selection holds at most 16,384 columns, the sheet's width: it
+/// needs no cap of its own.)
+const MAX_WHOLE_ROW_LINES: u64 = 100_000;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -76,7 +88,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Borders",
             ["Home", "Font"],
             None,
-            "{range?, preset: bottom|top|left|right|none|all|outside|thickOutside|thickBottom|doubleBottom|topBottom|topThickBottom|topDoubleBottom|insideHorizontal|insideVertical|inside|diagonalDown|diagonalUp, style?: thin|medium|thick|dashed|dotted|double|hair…, color?}",
+            "{range?, preset: bottom|top|left|right|none|all|outside|thickOutside|thickBottom|doubleBottom|topBottom|topThickBottom|topDoubleBottom|insideHorizontal|insideVertical|inside|diagonalDown|diagonalUp, style?: none|thin|medium|thick|dashed|dotted|double|hair|mediumDashed|dashDot|mediumDashDot|dashDotDot|mediumDashDotDot|slantDashDot, color?}",
             has_doc,
             borders
         ),
@@ -85,9 +97,9 @@ pub fn specs() -> Vec<CommandSpec> {
             "Format Cells…",
             ["Home", "Cells", "Format"],
             Some("Cmd+1"),
-            "{range?, style: {font?, fill?, borders?, align?: {reading_order?: Context|LeftToRight|RightToLeft|null, ...}, numFmt?, xlsxBuiltinNumFmt?, protection?}} (partial Style JSON merged in; null clears reading_order or xlsxBuiltinNumFmt, the kept XLSX locale number-format ID, which cell.get returns as xlsx_builtin_num_fmt; setting numFmt clears that ID unless paired with General and an ID 27–36 or 50–58; an ID outside 27–36 and 50–58, or one without numFmt General, is refused)",
+            "{range?, merge?, borderPreset?: inside|outside|all|none, borderLine?: {style,color}, style: {font?, fill?, borders?, align?: {reading_order?: Context|LeftToRight|RightToLeft|null, ...}, numFmt?, xlsxBuiltinNumFmt?, protection?}} (partial Style JSON merged in; null clears reading_order or xlsxBuiltinNumFmt, the kept XLSX locale number-format ID, which cell.get returns as xlsx_builtin_num_fmt; setting numFmt clears that ID unless paired with General and an ID 27–36 or 50–58; an ID outside 27–36 and 50–58, or one without numFmt General, is refused)",
             has_doc,
-            format_cells
+            format_cells_with_merge
         ),
         // Alignment
         CommandSpec {
@@ -273,15 +285,32 @@ fn with(p: &Json, key: &str, v: Json) -> Json {
     Json::Object(m)
 }
 
+/// The rows of `sheet` a filter hides: formatting leaves them as they are.
+fn filtered_rows(s: &Session, sheet: usize) -> Result<std::collections::BTreeSet<u32>> {
+    Ok(s.doc()?.wb.sheet(sheet).map(|sh| super::edit::filtered_rows(sh, RangeRef::cols(0, MAX_COLS - 1))).unwrap_or_default())
+}
+
 /// Applies `f` to the style of every targeted cell (whole rows/columns set the line format too).
+/// Rows hidden by a filter keep their format, as in Excel: formatting a filtered range changes
+/// only its visible cells. Rows hidden by hand are formatted.
 pub(crate) fn apply_style(s: &mut Session, p: &Json, f: impl Fn(&mut Style)) -> Result<Json> {
+    apply_style_and_borders(s, p, None, f)
+}
+
+fn apply_style_and_borders(s: &mut Session, p: &Json, border: Option<(&str, BorderLine)>, f: impl Fn(&mut Style)) -> Result<Json> {
     let sheet = target_sheet(s, p)?;
     let ranges = target_ranges(s, p)?;
+    let filtered = filtered_rows(s, sheet)?;
     let guarded = s.doc()?.wb.sheet(sheet).is_some_and(|sh| sh.protection.is_some());
     if s.doc()?.wb.sheet(sheet).is_some_and(|sh| sh.protection.as_ref().is_some_and(|pr| !pr.format_cells)) {
         return Err(EngineError::Other("The cell or chart you're trying to change is on a protected sheet.".into()));
     }
     edit(s, |cx| {
+        if let Some((preset, line)) = border
+            && p.get("style").and_then(Json::as_object).is_some_and(|v| v.is_empty())
+        {
+            return apply_borders(cx, sheet, &ranges, &filtered, preset, line);
+        }
         // Formatting on a protected sheet keeps the cell's permission flags: a format call
         // that flips `locked` from the format permission would authorize content edits that
         // the password should still gate, so those flags may not change (Excel keeps that
@@ -294,51 +323,124 @@ pub(crate) fn apply_style(s: &mut Session, p: &Json, f: impl Fn(&mut Style)) -> 
                 }
             };
         }
-        let mut cache: std::collections::HashMap<StyleId, StyleId> = std::collections::HashMap::new();
+        // PR #5610: alignment, fills and borders alone must not reset imported heights.
+        let mut cache = std::collections::HashMap::new();
+        let mut derive = |styles: &mut gridcraft_model::StyleTable, cur: StyleId| {
+            *cache.entry(cur).or_insert_with(|| {
+                let next = styles.derive(cur, &f);
+                let (a, b) = (styles.get(cur), styles.get(next));
+                let resize = a.font.size != b.font.size
+                    || a.align.wrap != b.align.wrap
+                    || (b.align.wrap && (a.font.bold != b.font.bold || a.num_fmt != b.num_fmt));
+                (next, resize)
+            })
+        };
+        // Cells a whole-column format stores beyond the selection's existing ones, over the
+        // whole command.
+        let mut budget: usize = 4_000_000;
+        let mut spend = |n: usize| match budget.checked_sub(n) {
+            Some(left) => {
+                budget = left;
+                Ok(())
+            }
+            None => Err(bad("format", "selection too large to format cell by cell")),
+        };
         for r in &ranges {
             let full_rows = r.is_full_rows();
             let full_cols = r.is_full_cols();
+            let filtered_in_range: Vec<u32> = filtered.range(r.start.row..=r.end.row).copied().collect();
             if full_rows || full_cols {
+                let row_lines = full_rows && !full_cols;
+                // Column formats before this edit: filtered rows keep showing them.
+                let old_cols: std::collections::BTreeMap<u32, StyleId> =
+                    cx.wb.sheet(sheet).map(|sh| sh.cols.iter().filter_map(|(c, i)| i.style.map(|st| (*c, st))).collect()).unwrap_or_default();
                 // Line formats.
-                let lines: Vec<u32> = if full_rows && !full_cols { (r.start.row..=r.end.row).collect() } else { (r.start.col..=r.end.col).collect() };
-                for line in lines {
+                let lines: Vec<u32> = if row_lines {
+                    (r.start.row..=r.end.row).filter(|row| !filtered.contains(row)).collect()
+                } else {
+                    (r.start.col..=r.end.col).collect()
+                };
+                for &line in &lines {
                     let cur = {
                         let sh = cx.wb.sheet(sheet);
-                        let info = if full_rows && !full_cols { sh.and_then(|s| s.rows.get(&line)) } else { sh.and_then(|s| s.cols.get(&line)) };
+                        let info = if row_lines { sh.and_then(|s| s.rows.get(&line)) } else { sh.and_then(|s| s.cols.get(&line)) };
                         info.and_then(|i| i.style).unwrap_or_default()
                     };
-                    let new = *cache.entry(cur).or_insert_with(|| cx.wb.styles.derive(cur, &f));
+                    let (new, _) = derive(&mut cx.wb.styles, cur);
                     guard_flags!(cur, new);
                     let sh = cx.sheet_mut(sheet)?;
-                    let map = if full_rows && !full_cols { &mut sh.rows } else { &mut sh.cols };
+                    let map = if row_lines { &mut sh.rows } else { &mut sh.cols };
                     map.entry(line).or_default().style = Some(new);
                 }
                 // Existing cells in those lines.
-                let cells: Vec<(CellRef, StyleId)> =
-                    cx.wb.sheet(sheet).map(|sh| sh.cells.iter_range(*r).map(|(c, x)| (c, x.style)).collect()).unwrap_or_default();
+                let cells: Vec<(CellRef, StyleId)> = cx
+                    .wb
+                    .sheet(sheet)
+                    .map(|sh| sh.cells.iter_range(*r).filter(|(c, _)| !filtered.contains(&c.row)).map(|(c, x)| (c, x.style)).collect())
+                    .unwrap_or_default();
                 for (c, st) in &cells {
-                    let new = *cache.entry(*st).or_insert_with(|| cx.wb.styles.derive(*st, &f));
+                    let (new, resize) = derive(&mut cx.wb.styles, *st);
                     guard_flags!(*st, new);
                     cx.sheet_mut(sheet)?.set_style(*c, new);
+                    if resize {
+                        cx.fit_rows.push((sheet, c.row));
+                    }
                 }
-                // Formatting touched these cells: re-fit their rows (Excel auto-fits).
-                cx.fit_rows.extend(cells.iter().map(|(c, _)| (sheet, c.row)));
+                if !row_lines {
+                    // A row format outranks a column format: the visible rows that have one take
+                    // the change on it (every column is selected) or on cells of their own.
+                    let styled_rows: Vec<(u32, StyleId)> = cx
+                        .wb
+                        .sheet(sheet)
+                        .map(|sh| {
+                            sh.rows
+                                .range(r.start.row..=r.end.row)
+                                .filter(|(row, _)| !filtered.contains(row))
+                                .filter_map(|(row, i)| i.style.map(|st| (*row, st)))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for (row, st) in styled_rows {
+                        let (new, resize) = derive(&mut cx.wb.styles, st);
+                        guard_flags!(st, new);
+                        if full_rows {
+                            cx.sheet_mut(sheet)?.rows.entry(row).or_default().style = Some(new);
+                            continue;
+                        }
+                        spend(lines.len())?;
+                        if resize {
+                            cx.fit_rows.push((sheet, row));
+                        }
+                        for &col in &lines {
+                            let c = CellRef::new(row, col);
+                            if cx.wb.sheet(sheet).is_some_and(|sh| sh.cells.get(c).is_none()) {
+                                cx.sheet_mut(sheet)?.set_style(c, new);
+                            }
+                        }
+                    }
+                    pin_filtered(cx, sheet, &old_cols, &lines, &filtered_in_range, &mut spend)?;
+                }
                 continue;
             }
             if r.count() > 4_000_000 {
                 return Err(bad("format", "selection too large to format cell by cell"));
             }
-            if r.height() <= 100_000 {
-                cx.fit_rows.extend((r.start.row..=r.end.row).map(|row| (sheet, row)));
-            }
-            for c in r.iter() {
+            let mut last_resize = None;
+            for c in r.iter().filter(|c| !filtered.contains(&c.row)) {
                 let st = cx.wb.sheet(sheet).map(|sh| sh.style_id(c)).unwrap_or_default();
-                let new = *cache.entry(st).or_insert_with(|| cx.wb.styles.derive(st, &f));
+                let (new, resize) = derive(&mut cx.wb.styles, st);
                 if new != st {
                     guard_flags!(st, new);
                     cx.sheet_mut(sheet)?.set_style(c, new);
+                    if resize && r.height() <= 100_000 && last_resize != Some(c.row) {
+                        cx.fit_rows.push((sheet, c.row));
+                        last_resize = Some(c.row);
+                    }
                 }
             }
+        }
+        if let Some((preset, line)) = border {
+            return apply_borders(cx, sheet, &ranges, &filtered, preset, line);
         }
         Ok(Json::Null)
     })
@@ -428,24 +530,6 @@ fn fill_color(s: &mut Session, p: &Json) -> Result<Json> {
     apply_style(s, p, |st| st.fill = if c == Color::Auto { Fill::default() } else { Fill::solid(c) })
 }
 
-fn border_style(name: &str) -> BorderStyle {
-    match name {
-        "medium" => BorderStyle::Medium,
-        "thick" => BorderStyle::Thick,
-        "dashed" => BorderStyle::Dashed,
-        "dotted" => BorderStyle::Dotted,
-        "double" => BorderStyle::Double,
-        "hair" => BorderStyle::Hair,
-        "mediumDashed" => BorderStyle::MediumDashed,
-        "dashDot" => BorderStyle::DashDot,
-        "mediumDashDot" => BorderStyle::MediumDashDot,
-        "dashDotDot" => BorderStyle::DashDotDot,
-        "slantDashDot" => BorderStyle::SlantDashDot,
-        "none" => BorderStyle::None,
-        _ => BorderStyle::Thin,
-    }
-}
-
 /// The presets `home.borders` applies; any other name is rejected. The catalog text of the
 /// command lists the same names.
 pub(crate) const BORDER_PRESETS: [&str; 18] = [
@@ -470,6 +554,255 @@ pub(crate) const BORDER_PRESETS: [&str; 18] = [
 ];
 
 /// Applies a preset cell border layout across the target ranges, rejecting invalid or unknown presets.
+/// The border change one cell takes, by the edges of the range it sits on, as
+/// `(top, bottom, left, right)`.
+fn edge_change(preset: &str, base: BorderStyle, color: Color, b: &mut Borders, edges: (bool, bool, bool, bool)) {
+    let (top, bottom, left, right) = edges;
+    let line = |style: BorderStyle| BorderLine { style, color };
+    match preset {
+        "none" => *b = Borders::default(),
+        "all" => {
+            b.top = line(base);
+            b.bottom = line(base);
+            b.left = line(base);
+            b.right = line(base);
+        }
+        "outside" | "thickOutside" => {
+            let st = if preset == "thickOutside" { BorderStyle::Thick } else { base };
+            if top {
+                b.top = line(st);
+            }
+            if bottom {
+                b.bottom = line(st);
+            }
+            if left {
+                b.left = line(st);
+            }
+            if right {
+                b.right = line(st);
+            }
+        }
+        "inside" | "insideHorizontal" | "insideVertical" => {
+            if preset != "insideVertical" {
+                if !top {
+                    b.top = line(base);
+                }
+                if !bottom {
+                    b.bottom = line(base);
+                }
+            }
+            if preset != "insideHorizontal" {
+                if !left {
+                    b.left = line(base);
+                }
+                if !right {
+                    b.right = line(base);
+                }
+            }
+        }
+        "top" if top => b.top = line(base),
+        "bottom" if bottom => b.bottom = line(base),
+        "left" if left => b.left = line(base),
+        "right" if right => b.right = line(base),
+        "thickBottom" if bottom => b.bottom = line(BorderStyle::Thick),
+        "doubleBottom" if bottom => b.bottom = line(BorderStyle::Double),
+        "topBottom" => {
+            if top {
+                b.top = line(base);
+            }
+            if bottom {
+                b.bottom = line(base);
+            }
+        }
+        "topThickBottom" => {
+            if top {
+                b.top = line(base);
+            }
+            if bottom {
+                b.bottom = line(BorderStyle::Thick);
+            }
+        }
+        "topDoubleBottom" => {
+            if top {
+                b.top = line(base);
+            }
+            if bottom {
+                b.bottom = line(BorderStyle::Double);
+            }
+        }
+        "diagonalDown" => b.diag_down = line(base),
+        "diagonalUp" => b.diag_up = line(base),
+        _ => {}
+    }
+}
+
+/// The cells a whole-row selection would hold when the borders are applied, judged before any
+/// is applied: the first cells `left`/`outside`/`thickOutside` materialise on the selected rows,
+/// plus the cells the sheet already holds -- the reader of the saved file counts every `<c>`
+/// element of a part and refuses one past [`MAX_XML_NODES`], keeping only the rows it managed to
+/// read, which is the loss #2484 is about. The ranges of one selection are judged together: ten
+/// disjoint 100,000-row ranges each pass the per-range cap while together they materialise a
+/// million cells. Errors when the projection exceeds what the sheet may gain.
+fn project_line_cells(cx: &Ctx<'_>, sheet: usize, ranges: &[RangeRef], preset: &str) -> Result<()> {
+    if !matches!(preset, "left" | "outside" | "thickOutside") {
+        return Ok(());
+    }
+    let mut projected: u64 = 0;
+    for r in ranges {
+        if r.is_full_rows() && !r.is_full_cols() {
+            let rows = u64::from(r.end.row.saturating_sub(r.start.row)).saturating_add(1);
+            let present =
+                cx.wb.sheet(sheet).map(|sh| sh.cells.iter_range(*r).filter(|(c, _)| c.col == r.start.col).count() as u64).unwrap_or_default();
+            projected = projected.saturating_add(rows.saturating_sub(present));
+        }
+    }
+    let held = cx.wb.sheet(sheet).map(|sh| sh.cells.len() as u64).unwrap_or_default();
+    let budget = (MAX_XML_NODES as u64).saturating_sub(held).min(MAX_WHOLE_ROW_LINES);
+    if projected > budget {
+        return Err(bad("home.borders", "selection too large"));
+    }
+    Ok(())
+}
+
+/// Borders of a whole row or column go on that line's default style, as Excel stores them: the
+/// edges that every cell of the line has, which a cell in the middle of the line has. The first
+/// and last row or column keep their own per-cell edges in `borders`.
+fn line_borders(
+    cx: &mut Ctx<'_>,
+    sheet: usize,
+    r: RangeRef,
+    preset: &str,
+    base: BorderStyle,
+    color: Color,
+    hidden: &std::collections::BTreeSet<u32>,
+) -> Result<()> {
+    let columns = r.is_full_cols();
+    let lines: Vec<u32> = if columns { (r.start.col..=r.end.col).collect() } else { (r.start.row..=r.end.row).collect() };
+    for n in lines {
+        if !columns && hidden.contains(&n) {
+            continue;
+        }
+        let cur = {
+            let sh = cx.wb.sheet(sheet);
+            let info = if columns { sh.and_then(|s| s.cols.get(&n)) } else { sh.and_then(|s| s.rows.get(&n)) };
+            info.and_then(|i| i.style).unwrap_or_default()
+        };
+        let (top, bottom, left, right) =
+            if columns { (false, false, n == r.start.col, n == r.end.col) } else { (n == r.start.row, n == r.end.row, false, false) };
+        let new = cx.wb.styles.derive(cur, |st| edge_change(preset, base, color, &mut st.borders, (top, bottom, left, right)));
+        if new != cur {
+            let sh = cx.sheet_mut(sheet)?;
+            let map = if columns { &mut sh.cols } else { &mut sh.rows };
+            map.entry(n).or_default().style = Some(new);
+        }
+    }
+    Ok(())
+}
+
+/// `preset = "none"` on a whole row or column: a border line can be drawn from either side, so the
+/// facing edge of the neighbouring line and of its cells goes too, as the per-cell path does.
+fn none_neighbours(cx: &mut Ctx<'_>, sheet: usize, r: RangeRef, columns: bool, hidden: &std::collections::BTreeSet<u32>) -> Result<()> {
+    let (from, to, last) = if columns { (r.start.col, r.end.col, MAX_COLS - 1) } else { (r.start.row, r.end.row, MAX_ROWS - 1) };
+    for (n, lower) in [(from.checked_sub(1), true), (to.checked_add(1).filter(|n| *n <= last), false)] {
+        let Some(n) = n else { continue };
+        if !columns && hidden.contains(&n) {
+            continue;
+        }
+        let clear = |b: &mut Borders| {
+            if columns {
+                if lower {
+                    b.right = BorderLine::default();
+                } else {
+                    b.left = BorderLine::default();
+                }
+            } else if lower {
+                b.bottom = BorderLine::default();
+            } else {
+                b.top = BorderLine::default();
+            }
+        };
+        let cur = {
+            let sh = cx.wb.sheet(sheet);
+            let info = if columns { sh.and_then(|s| s.cols.get(&n)) } else { sh.and_then(|s| s.rows.get(&n)) };
+            info.and_then(|i| i.style).unwrap_or_default()
+        };
+        let new = cx.wb.styles.derive(cur, |st| clear(&mut st.borders));
+        if new != cur {
+            let sh = cx.sheet_mut(sheet)?;
+            let map = if columns { &mut sh.cols } else { &mut sh.rows };
+            map.entry(n).or_default().style = Some(new);
+        }
+        let span = if columns {
+            RangeRef::new(CellRef::new(0, n), CellRef::new(MAX_ROWS - 1, n))
+        } else {
+            RangeRef::new(CellRef::new(n, 0), CellRef::new(n, MAX_COLS - 1))
+        };
+        let cells: Vec<(CellRef, StyleId)> =
+            cx.wb.sheet(sheet).map(|sh| sh.cells.iter_range(span).map(|(c, x)| (c, x.style)).collect()).unwrap_or_default();
+        for (c, st) in &cells {
+            if hidden.contains(&c.row) {
+                continue;
+            }
+            let new = cx.wb.styles.derive(*st, |s| clear(&mut s.borders));
+            if new != *st {
+                let sh = cx.sheet_mut(sheet)?;
+                sh.set_style(*c, new);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn pin_filtered(
+    cx: &mut Ctx<'_>,
+    sheet: usize,
+    old_cols: &std::collections::BTreeMap<u32, StyleId>,
+    lines: &[u32],
+    filtered_in_range: &[u32],
+    mut spend: impl FnMut(usize) -> Result<()>,
+) -> Result<()> {
+    if filtered_in_range.is_empty() || lines.is_empty() {
+        return Ok(());
+    }
+    // A filtered row that went by the column formats keeps showing the old ones,
+    // on cells of its own in the selected columns, or, when one of those had the
+    // default (a blank cell can't hold it) or that takes more cells, under a row
+    // format of the most common old column format, with cells of its own in the
+    // columns whose format differs. That row format stays the default while any
+    // column went by the default, which no cell could restore under another one.
+    let old_of = |col: u32| old_cols.get(&col).copied().unwrap_or_default();
+    let base = if old_cols.len() >= gridcraft_core::MAX_COLS as usize && old_cols.values().all(|st| *st != StyleId::DEFAULT) {
+        let mut counts: std::collections::HashMap<StyleId, usize> = std::collections::HashMap::new();
+        for st in old_cols.values() {
+            *counts.entry(*st).or_default() += 1;
+        }
+        counts.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0))).map_or(StyleId::DEFAULT, |(st, _)| st)
+    } else {
+        StyleId::DEFAULT
+    };
+    let others: Vec<(u32, StyleId)> = old_cols.iter().filter(|(_, st)| **st != base).map(|(c, st)| (*c, *st)).collect();
+    let per_col = lines.iter().all(|c| old_of(*c) != StyleId::DEFAULT) && lines.len() <= others.len();
+    let (row_style, pins) = if per_col { (None, lines.iter().map(|c| (*c, old_of(*c))).collect()) } else { (Some(base), others) };
+    for &row in filtered_in_range {
+        if cx.wb.sheet(sheet).is_some_and(|sh| sh.rows.get(&row).is_some_and(|i| i.style.is_some())) {
+            continue;
+        }
+        spend(pins.len())?;
+        let sh = cx.sheet_mut(sheet)?;
+        if let Some(st) = row_style {
+            sh.rows.entry(row).or_default().style = Some(st);
+        }
+        for &(col, st) in &pins {
+            let c = CellRef::new(row, col);
+            if sh.cells.get(c).is_none() {
+                sh.set_style(c, st);
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn borders(s: &mut Session, p: &Json) -> Result<Json> {
     // A missing or null preset means the default, like the other optional parameters.
     let preset = match p.get("preset").filter(|v| !v.is_null()) {
@@ -477,130 +810,154 @@ fn borders(s: &mut Session, p: &Json) -> Result<Json> {
         Some(v) => v.as_str().ok_or_else(|| bad("home.borders", "expected a string border preset"))?.to_string(),
     };
     if !BORDER_PRESETS.contains(&preset.as_str()) {
-        return Err(bad("home.borders", format!("unknown border preset `{preset}`")));
+        return Err(bad("home.borders", format!("unknown border preset `{preset}`; expected {}", BORDER_PRESETS.join(", "))));
     }
     let color = color_param(p.get("color")).unwrap_or(Color::Auto);
-    let base = border_style(str_param(p, "style").unwrap_or("thin"));
+    let base = match p.get("style").filter(|v| !v.is_null()) {
+        None => BorderStyle::Thin,
+        Some(v) => v.as_str().and_then(BorderStyle::from_name).ok_or_else(|| {
+            bad("home.borders", format!("unknown border style `{v}`; expected {}", BorderStyle::ALL.map(BorderStyle::name).join(", ")))
+        })?,
+    };
     let sheet = target_sheet(s, p)?;
     let ranges = target_ranges(s, p)?;
+    let filtered = filtered_rows(s, sheet)?;
     if s.doc()?.wb.sheet(sheet).is_some_and(|sh| sh.protection.as_ref().is_some_and(|pr| !pr.format_cells)) {
         return Err(EngineError::Other("The cell or chart you're trying to change is on a protected sheet.".into()));
     }
-    edit(s, |cx| {
-        for r in &ranges {
-            if r.count() > 2_000_000 {
+    edit(s, |cx| apply_borders(cx, sheet, &ranges, &filtered, &preset, BorderLine { style: base, color }))
+}
+
+fn apply_borders(
+    cx: &mut Ctx<'_>,
+    sheet: usize,
+    ranges: &[RangeRef],
+    filtered: &std::collections::BTreeSet<u32>,
+    preset: &str,
+    line: BorderLine,
+) -> Result<Json> {
+    let BorderLine { style: base, color } = line;
+    project_line_cells(cx, sheet, ranges, preset)?;
+    // A given style has at most sixteen edge masks, independently of the row count.
+    let mut derived = std::collections::HashMap::new();
+    for r in ranges {
+        if r.is_full_rows() != r.is_full_cols() {
+            let columns = r.is_full_cols();
+            if !columns && u64::from(r.end.row.saturating_sub(r.start.row)).saturating_add(1) > MAX_WHOLE_ROW_LINES {
                 return Err(bad("home.borders", "selection too large"));
             }
-            for c in r.iter() {
-                let (top, bottom, left, right) = (c.row == r.start.row, c.row == r.end.row, c.col == r.start.col, c.col == r.end.col);
-                let st = cx.wb.sheet(sheet).map(|sh| sh.style_id(c)).unwrap_or_default();
-                let line = |style: BorderStyle| BorderLine { style, color };
-                let new = cx.wb.styles.derive(st, |s| {
-                    let b = &mut s.borders;
-                    match preset.as_str() {
-                        "none" => *b = Borders::default(),
-                        "all" => {
-                            b.top = line(base);
-                            b.bottom = line(base);
-                            b.left = line(base);
-                            b.right = line(base);
-                        }
-                        "outside" | "thickOutside" => {
-                            let st = if preset == "thickOutside" { BorderStyle::Thick } else { base };
-                            if top {
-                                b.top = line(st);
-                            }
-                            if bottom {
-                                b.bottom = line(st);
-                            }
-                            if left {
-                                b.left = line(st);
-                            }
-                            if right {
-                                b.right = line(st);
-                            }
-                        }
-                        "inside" | "insideHorizontal" | "insideVertical" => {
-                            if preset != "insideVertical" {
-                                if !top {
-                                    b.top = line(base);
-                                }
-                                if !bottom {
-                                    b.bottom = line(base);
-                                }
-                            }
-                            if preset != "insideHorizontal" {
-                                if !left {
-                                    b.left = line(base);
-                                }
-                                if !right {
-                                    b.right = line(base);
-                                }
-                            }
-                        }
-                        "top" if top => b.top = line(base),
-                        "bottom" if bottom => b.bottom = line(base),
-                        "left" if left => b.left = line(base),
-                        "right" if right => b.right = line(base),
-                        "thickBottom" if bottom => b.bottom = line(BorderStyle::Thick),
-                        "doubleBottom" if bottom => b.bottom = line(BorderStyle::Double),
-                        "topBottom" => {
-                            if top {
-                                b.top = line(base);
-                            }
-                            if bottom {
-                                b.bottom = line(base);
-                            }
-                        }
-                        "topThickBottom" => {
-                            if top {
-                                b.top = line(base);
-                            }
-                            if bottom {
-                                b.bottom = line(BorderStyle::Thick);
-                            }
-                        }
-                        "topDoubleBottom" => {
-                            if top {
-                                b.top = line(base);
-                            }
-                            if bottom {
-                                b.bottom = line(BorderStyle::Double);
-                            }
-                        }
-                        "diagonalDown" => b.diag_down = line(base),
-                        "diagonalUp" => b.diag_up = line(base),
-                        _ => {}
+            let Some(first) = (r.start.row..=r.end.row).find(|row| !filtered.contains(row)) else { continue };
+            let Some(last) = (r.start.row..=r.end.row).rev().find(|row| !filtered.contains(row)) else { continue };
+            let visible = RangeRef::new(CellRef::new(first, r.start.col), CellRef::new(last, r.end.col));
+            let old_cols: std::collections::BTreeMap<u32, StyleId> = if columns && !filtered.is_empty() {
+                cx.wb.sheet(sheet).map(|sh| sh.cols.iter().filter_map(|(c, i)| i.style.map(|st| (*c, st))).collect()).unwrap_or_default()
+            } else {
+                Default::default()
+            };
+            line_borders(cx, sheet, if columns { *r } else { visible }, preset, base, color, filtered)?;
+            let mut cells: Vec<(CellRef, StyleId)> =
+                cx.wb.sheet(sheet).map(|sh| sh.cells.iter_range(*r).map(|(c, x)| (c, x.style)).collect()).unwrap_or_default();
+            if !columns && matches!(preset, "left" | "outside" | "thickOutside") {
+                // Excel draws a whole row's left edge on the first cell of *every* selected
+                // row, materialising each one when that sheet row is empty; the rows' lines
+                // never take a left edge. Those three presets are the ones whose left edge
+                // *is* the selection's: `all` and the inside presets put it on the rows'
+                // lines instead and store no cell at all (measured in Excel over 8-row and
+                // 10,000-row selections).
+                let present: std::collections::HashSet<u32> = cells.iter().filter(|(c, _)| c.col == r.start.col).map(|(c, _)| c.row).collect();
+                for row in r.start.row..=r.end.row {
+                    if filtered.contains(&row) || present.contains(&row) {
+                        continue;
                     }
-                });
+                    let at = CellRef::new(row, r.start.col);
+                    let st = cx.wb.sheet(sheet).map(|sh| sh.style_id(at)).unwrap_or_default();
+                    cells.push((at, st));
+                }
+            }
+            for (c, st) in &cells {
+                if filtered.contains(&c.row) {
+                    continue;
+                }
+                let (top, mut bottom, left, mut right) = (c.row == first, c.row == last, c.col == r.start.col, c.col == r.end.col);
+                if columns {
+                    // Excel never stores a whole column's bottom edge, boundary cell or not.
+                    bottom = false;
+                } else {
+                    // ... nor a whole row's right edge.
+                    right = false;
+                }
+                let edges = (top, bottom, left, right);
+                let new = *derived
+                    .entry((*st, edges))
+                    .or_insert_with(|| cx.wb.styles.derive(*st, |s| edge_change(preset, base, color, &mut s.borders, edges)));
+                if new != *st {
+                    let sh = cx.sheet_mut(sheet)?;
+                    sh.set_style(*c, new);
+                }
+            }
+            if preset == "none" {
+                none_neighbours(cx, sheet, *r, columns, filtered)?;
+            }
+            if columns && !filtered.is_empty() {
+                let sh = cx.wb.sheet(sheet).ok_or(EngineError::NoDocument)?;
+                let changed: Vec<_> = sh
+                    .cols
+                    .iter()
+                    .filter_map(|(&col, info)| (info.style.unwrap_or_default() != old_cols.get(&col).copied().unwrap_or_default()).then_some(col))
+                    .collect();
+                let mut available = MAX_XML_NODES.saturating_sub(sh.cells.len());
+                pin_filtered(cx, sheet, &old_cols, &changed, &filtered.iter().copied().collect::<Vec<_>>(), |n| {
+                    available = available.checked_sub(n).ok_or_else(|| bad("home.borders", "selection too large"))?;
+                    Ok(())
+                })?;
+            }
+            continue;
+        }
+        if r.count() > 2_000_000 {
+            return Err(bad("home.borders", "selection too large"));
+        }
+        // Rows a filter hides keep their borders, and the outline runs along the first and
+        // last visible rows, so a bottom border shows even when the last row is filtered.
+        let Some(first) = (r.start.row..=r.end.row).find(|row| !filtered.contains(row)) else { continue };
+        let Some(last) = (r.start.row..=r.end.row).rev().find(|row| !filtered.contains(row)) else { continue };
+        for c in r.iter().filter(|c| !filtered.contains(&c.row)) {
+            let (top, bottom, left, right) = (c.row == first, c.row == last, c.col == r.start.col, c.col == r.end.col);
+            let st = cx.wb.sheet(sheet).map(|sh| sh.style_id(c)).unwrap_or_default();
+            let edges = (top, bottom, left, right);
+            let new =
+                *derived.entry((st, edges)).or_insert_with(|| cx.wb.styles.derive(st, |s| edge_change(preset, base, color, &mut s.borders, edges)));
+            if new != st {
                 cx.sheet_mut(sheet)?.set_style(c, new);
-                if preset == "none" {
-                    // A shared line can be stored on either cell. Selected cells are handled
-                    // by this loop; remove only facing edges outside this range.
-                    for (boundary, dr, dc) in [(top, -1, 0), (bottom, 1, 0), (left, 0, -1), (right, 0, 1)] {
-                        if !boundary {
-                            continue;
-                        }
-                        let Some(neighbor) = c.offset(dr, dc) else { continue };
-                        let st = cx.wb.sheet(sheet).map(|sh| sh.style_id(neighbor)).unwrap_or_default();
-                        let new = cx.wb.styles.derive(st, |s| {
-                            let edge = match (dr, dc) {
-                                (-1, _) => &mut s.borders.bottom,
-                                (1, _) => &mut s.borders.top,
-                                (_, -1) => &mut s.borders.right,
-                                _ => &mut s.borders.left,
-                            };
-                            *edge = BorderLine::default();
-                        });
-                        if new != st {
-                            cx.sheet_mut(sheet)?.set_style(neighbor, new);
-                        }
+            }
+            if preset == "none" {
+                // A shared line can be stored on either cell. Selected cells are handled
+                // by this loop; remove only facing edges outside this range.
+                for (boundary, dr, dc) in [(top, -1, 0), (bottom, 1, 0), (left, 0, -1), (right, 0, 1)] {
+                    if !boundary {
+                        continue;
+                    }
+                    let Some(neighbor) = c.offset(dr, dc) else { continue };
+                    if filtered.contains(&neighbor.row) {
+                        continue;
+                    }
+                    let st = cx.wb.sheet(sheet).map(|sh| sh.style_id(neighbor)).unwrap_or_default();
+                    let new = cx.wb.styles.derive(st, |s| {
+                        let edge = match (dr, dc) {
+                            (-1, _) => &mut s.borders.bottom,
+                            (1, _) => &mut s.borders.top,
+                            (_, -1) => &mut s.borders.right,
+                            _ => &mut s.borders.left,
+                        };
+                        *edge = BorderLine::default();
+                    });
+                    if new != st {
+                        cx.sheet_mut(sheet)?.set_style(neighbor, new);
                     }
                 }
             }
         }
-        Ok(Json::Null)
-    })
+    }
+    Ok(Json::Null)
 }
 
 /// Serialize a complete style for Format Cells, where an omitted key leaves the target unchanged.
@@ -612,6 +969,48 @@ pub fn format_cells_style_json(style: &Style) -> serde_json::Result<Json> {
         }
     }
     Ok(value)
+}
+
+/// An optional merge is part of the same undo step as the format draft.
+/// Reuse the normal table, spill, array and protection checks. Unlike the
+/// dedicated Merge command this dialog has no destructive confirmation.
+fn format_cells_with_merge(s: &mut Session, p: &Json) -> Result<Json> {
+    let Some(request) = p.get("merge") else { return format_cells(s, p) };
+    let enabled = request.as_bool().ok_or_else(|| bad("home.formatCells", "merge must be a boolean"))?;
+    if p.get("borderPreset").is_some() && p.get("style").is_none() {
+        return Err(bad("home.formatCells", "borderPreset requires a style object"));
+    }
+    let sheet = target_sheet(s, p)?;
+    let hidden = filtered_rows(s, sheet)?;
+    let sh = s.doc()?.wb.sheet(sheet).ok_or(EngineError::NoDocument)?;
+    for range in target_ranges(s, p)? {
+        if hidden.range(range.start.row..=range.end.row).next().is_some()
+            || sh.merges.iter().any(|m| m.intersects(&range) && hidden.range(m.start.row..=m.end.row).next().is_some())
+        {
+            return Err(EngineError::Other("Cannot merge across filtered rows.".into()));
+        }
+        if enabled
+            && (sh.cells.iter_range(range).any(|(at, cell)| at != range.start && cell.has_content())
+                || sh.cell_pictures.keys().any(|&at| at != range.start && range.contains(at))
+                || sh.spill_ranges.values().any(|m| m.intersects(&range)))
+        {
+            return Err(EngineError::Other("Merging would discard cell contents.".into()));
+        }
+    }
+
+    let group = s.group_begin("Format Cells")?;
+    let result =
+        merge(s, p, if enabled { "cells" } else { "unmerge" }).and_then(|_| if p.get("style").is_some() { format_cells(s, p) } else { ok() });
+    match result {
+        Ok(value) => {
+            s.group_end(group)?;
+            Ok(value)
+        }
+        Err(error) => {
+            s.group_rollback(group)?;
+            Err(error)
+        }
+    }
 }
 
 fn format_cells(s: &mut Session, p: &Json) -> Result<Json> {
@@ -649,7 +1048,23 @@ fn format_cells(s: &mut Session, p: &Json) -> Result<Json> {
     let _: Style = serde_json::from_value(merged).map_err(|e| bad("home.formatCells", e.to_string()))?;
     // The warning is for an edit that turns an effect on, not one that leaves it as it was.
     let turned_on = std::cell::Cell::new(false);
-    apply_style(s, p, |st| {
+    let border = match p.get("borderPreset").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => {
+            let preset = v
+                .as_str()
+                .filter(|v| matches!(*v, "inside" | "outside" | "all" | "none"))
+                .ok_or_else(|| bad("home.formatCells", "invalid borderPreset"))?;
+            let line = if preset == "none" {
+                BorderLine::default()
+            } else {
+                serde_json::from_value::<BorderLine>(p.get("borderLine").cloned().unwrap_or(Json::Null))
+                    .map_err(|e| bad("home.formatCells", format!("invalid borderLine: {e}")))?
+            };
+            Some((preset, line))
+        }
+    };
+    apply_style_and_borders(s, p, border, |st| {
         if let Ok(cur) = serde_json::to_value(&*st)
             && let Ok(new) = serde_json::from_value::<Style>(merge_json(cur, &patch))
         {
@@ -698,9 +1113,10 @@ fn snake_case_keys(v: &Json) -> Json {
     }
 }
 
-/// Deep-merges `patch` into `base` (objects merge, everything else replaces).
+/// Deep-merge style fields, but replace externally tagged colour variants as a unit.
 pub(crate) fn merge_json(mut base: Json, patch: &Json) -> Json {
     match (&mut base, patch) {
+        (Json::Object(_), Json::Object(p)) if p.contains_key("Rgb") || p.contains_key("Theme") => patch.clone(),
         (Json::Object(b), Json::Object(p)) => {
             for (k, v) in p {
                 let cur = b.remove(k).unwrap_or(Json::Null);
@@ -1039,6 +1455,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn format_merge_is_one_undo_and_bad_styles_roll_back_the_merge() {
+        let mut s = crate::Session::new();
+        s.new_workbook();
+        let range = RangeRef::parse("A1:B1").unwrap();
+        let merged = |s: &Session| s.doc().unwrap().wb.active().unwrap().merges.contains(&range);
+        let bold = |s: &Session| {
+            let wb = &s.doc().unwrap().wb;
+            wb.styles.get(wb.active().unwrap().style_id(range.start)).font.bold
+        };
+        let before = s.doc().unwrap().undo.len();
+        assert!(s.execute("home.formatCells", json!({"range":"A1:B1","merge":true,"style":{"font":{"bold":"invalid"}}})).is_err());
+        assert!(!merged(&s));
+        assert_eq!(s.doc().unwrap().undo.len(), before);
+        s.execute("home.formatCells", json!({"range":"A1:B1","merge":true,"style":{"font":{"bold":true}}})).unwrap();
+        assert!(merged(&s) && bold(&s));
+        assert_eq!(s.doc().unwrap().undo.len(), before + 1);
+        s.execute("edit.undo", json!({})).unwrap();
+        assert!(!merged(&s) && !bold(&s));
+        s.execute("cell.set", json!({"cell":"B1","input":"keep"})).unwrap();
+        assert!(s.execute("home.formatCells", json!({"range":"A1:B1","merge":true,"style":{"font":{"bold":true}}})).is_err());
+        assert!(!merged(&s) && !bold(&s));
+        assert_eq!(s.doc().unwrap().wb.active().unwrap().value(range.end), gridcraft_core::Value::from("keep"));
+    }
+
+    #[test]
     fn merge_across_keeps_the_first_value_of_each_row() {
         let mut s = crate::Session::new();
         s.new_workbook();
@@ -1202,6 +1643,26 @@ mod tests {
         assert!(table > plain, "the bold table header is wider than the same plain text: {table} vs {plain}");
     }
 
+    #[test]
+    fn format_cells_replaces_color_variants_across_mixed_cells() {
+        let mut s = crate::Session::new();
+        s.new_workbook();
+        let theme = json!({"Theme": [4, -100]});
+        let rgb = json!({"Rgb": 0xabcdef_u32});
+        for color in [&theme, &rgb, &theme] {
+            let style = json!({"font": {"color": color}, "fill": {"fg": color}, "borders": {"left": {"color": color}}});
+            s.execute("home.formatCells", json!({"range": "A1:B1", "style": style})).unwrap();
+            for cell in ["A1", "B1"] {
+                let got = s.execute("cell.get", json!({"cell": cell})).unwrap();
+                let st = &got["style"];
+                assert_eq!(&st["font"]["color"], color);
+                assert_eq!(&st["fill"]["fg"], color);
+                assert_eq!(&st["borders"]["left"]["color"], color);
+            }
+            s.execute("home.formatCells", json!({"range": "A1", "style": {"font": {"color": "Auto"}}})).unwrap();
+        }
+    }
+
     /// Outlined letters have no Font-group command; Format Cells' style JSON sets and clears them.
     #[test]
     fn format_cells_sets_outlined_letters() {
@@ -1214,7 +1675,7 @@ mod tests {
         assert_eq!(s.execute("cell.get", json!({"cell": "A1"})).unwrap()["style"]["font"]["outline"], false);
     }
 
-    /// The Format Cells dialog sends the active cell's whole style to every selected cell, so a
+    /// Automation can still send the active cell's whole style to every selected cell, so a
     /// non-outlined active cell must clear outline on the others, as it does bold.
     #[test]
     fn format_cells_whole_style_clears_outline_on_the_selection() {

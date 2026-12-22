@@ -14,6 +14,81 @@ fn press(h: &mut egui_kittest::Harness<'static, SheetApp>, key: Key) {
 }
 
 #[test]
+fn symbol_picker_previews_before_inserting_and_remembers_favorites() {
+    let mut s = Session::new();
+    s.new_workbook();
+    let mut h = crate::common::os_harness(s, OperatingSystem::Nix);
+    h.run_steps(4);
+    for key in [Key::F10, Key::I, Key::S] {
+        press(&mut h, key);
+    }
+    h.run_steps(4);
+    h.get_by_label("£").click();
+    h.run_steps(3);
+    h.get_by_label("Add favorite").click();
+    h.run_steps(3);
+    assert_eq!(h.state().ui.favorite_symbols, "£");
+    assert!(!h.state().session.journal.iter().any(|(id, _)| id == "insert.symbol"));
+    h.get_by_label("Insert symbol").click();
+    h.run_steps(4);
+    assert!(h.state().session.journal.iter().any(|(id, p)| id == "insert.symbol" && p["char"] == "£"));
+}
+
+#[test]
+fn symbol_picker_searches_by_name_across_categories() {
+    let mut s = Session::new();
+    s.new_workbook();
+    let mut h = crate::common::os_harness(s, OperatingSystem::Nix);
+    h.run_steps(4);
+    for key in [Key::F10, Key::I, Key::S] {
+        press(&mut h, key);
+    }
+    h.run_steps(4);
+    h.input_mut().events.push(Event::Text("nonbreaking hyphen".into()));
+    h.run_steps(3);
+    assert!(h.query_by_label("Nonbreaking hyphen").is_some());
+    assert!(h.query_by_label("€").is_none());
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(!h.state().session.journal.iter().any(|(id, _)| id == "insert.symbol"));
+}
+
+#[test]
+fn symbol_picker_accepts_unicode_and_rejects_surrogates() {
+    let mut s = Session::new();
+    s.new_workbook();
+    // Exercise the picker even when the pinned font has no ruble sign. The ribbon
+    // renders a code fallback and writes the actual scalar to the workbook.
+    let mut app = crate::common::app(s);
+    app.ui.ribbon_tab = "Insert".into();
+    let mut h = crate::common::builder().with_size(egui::vec2(1200., 720.)).build_ui_state(
+        |ui, app: &mut SheetApp| {
+            app.logic(ui.ctx());
+            gridcraft_ui_egui::ribbon::show(app, ui);
+        },
+        app,
+    );
+    h.run_steps(4);
+    h.get_by_label("Symbol").click();
+    h.run_steps(4);
+    h.input_mut().events.push(Event::Text("U+D800".into()));
+    h.run_steps(3);
+    assert!(h.query_by_label("No matches or invalid Unicode code").is_some());
+    assert!(!h.state().session.journal.iter().any(|(id, _)| id == "insert.symbol"));
+    for _ in 0..6 {
+        h.key_press(Key::Backspace);
+        h.run_steps(2);
+    }
+    h.input_mut().events.push(Event::Text("U+20BD".into()));
+    h.run_steps(3);
+    h.key_press(Key::Enter);
+    h.run_steps(4);
+    assert!(h.state().session.journal.iter().any(|(id, p)| id == "insert.symbol" && p["char"] == "₽"));
+    let sheet = h.state().session.doc().unwrap().wb.active().unwrap();
+    assert_eq!(sheet.value(gridcraft_engine::core::CellRef::new(0, 0)), gridcraft_engine::core::Value::from("₽"));
+}
+
+#[test]
 fn alt_i_s_opens_the_symbol_gallery_and_leaves_the_cell_alone() {
     // Insert > Symbol picks a symbol; running insert.symbol with no symbol set the active cell
     // to its own text again, re-reading it (a Python cell lost its code, text could turn into a

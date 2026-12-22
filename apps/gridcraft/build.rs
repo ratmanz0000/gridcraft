@@ -62,7 +62,7 @@ fn main() {
         // The Launcher compares the PE ProductVersion with the exact feed identity.
         res.set("ProductVersion", &built_version);
     } else {
-        res.set("ProductVersion", &format!("{built_version}-extreme.2"));
+        res.set("ProductVersion", &format!("{built_version}-extreme.3"));
     }
     if let Err(e) = res.compile() {
         if std::env::var_os("GRIDCRAFT_REQUIRE_WINRES").is_some() {

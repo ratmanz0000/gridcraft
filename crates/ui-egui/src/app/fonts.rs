@@ -45,6 +45,17 @@ impl SheetApp {
         if self.session.text_width.is_some() {
             return;
         }
+        let layout = ctx.clone();
+        self.session.wrapped_height = Some(std::sync::Arc::new(move |text, font, width| {
+            let family = theme::cell_family(&font.name, font.bold, font.italic);
+            let id = egui::FontId::new(font.size * 96.0 / 72.0, family);
+            layout.fonts_mut(|f| {
+                f.families().contains(&id.family).then(|| {
+                    let job = egui::text::LayoutJob::simple(text.to_owned(), id, egui::Color32::PLACEHOLDER, width);
+                    f.layout_job(job).size().y
+                })
+            })
+        }));
         let ctx = ctx.clone();
         self.session.text_width = Some(std::sync::Arc::new(move |text, font, exact| theme::cell_text_width(&ctx, text, font, exact)));
     }

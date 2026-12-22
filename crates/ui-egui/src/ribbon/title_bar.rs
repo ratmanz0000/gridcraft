@@ -128,7 +128,13 @@ pub fn title_bar(app: &mut SheetApp, ui: &mut Ui) {
                 left_end = tabs.min_rect().right();
             }
             let center = pos2((left_end + right.inner) / 2., rect.center().y);
-            let title = app.session.active().map(|d| d.display_title()).unwrap_or_default();
+            let title = app.session.active().map(|d| {
+                if d.grouped.len() > 1 {
+                    format!("[{} ×{}] {}", app.ui.language.tr("Sheet group"), d.grouped.len(), d.display_title())
+                } else {
+                    d.display_title().to_string()
+                }
+            }).unwrap_or_default();
             let dirty = app.session.active().is_some_and(|d| d.is_dirty());
             let max_w = title_max_width(center.x, left_end, right.inner);
             paint_title(ui, center, &title, dirty, max_w, t.text);

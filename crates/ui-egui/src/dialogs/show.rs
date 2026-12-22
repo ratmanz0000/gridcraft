@@ -207,7 +207,7 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
     let mut win_open = true;
     let mut confirm = false;
     let mut print_preview = false;
-    let width = match d.name.as_str() {
+    let width: f32 = match d.name.as_str() {
         "formatCells" => (ctx.content_rect().width() - 48.).clamp(260., 580.),
         "about" => 820.0,
         "insertFunction" | "functionArguments" | "commandSearch" | "nameManager" | "manageRules" | "newFormattingRule" | "journal" | "agents"
@@ -221,6 +221,8 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
         "pasteSpecial" => 480.0,
         _ => 380.0,
     };
+    let width = width.min((ctx.content_rect().width() - 32.).max(1.));
+    let nested_format_popup = d.name == "formatCells" && egui::Popup::is_any_open(ctx);
     let window_id = egui::Id::unique("dialog").with(&d.name);
     let window = egui::Window::new(app.ui.language.tr(&d.title))
         .id(window_id)
@@ -244,11 +246,11 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
                 ref_edit(app, ui, &mut d, key, RefLabel::Named(&title), (width - 40.0).min(380.0));
                 return;
             }
-            ui.set_min_width(width - 20.0);
+            ui.set_min_width((width - 20.0).max(0.));
             match d.name.as_str() {
                 "formatCells" => {
                     ui.set_width(width);
-                    format_cells(app, ui, &mut d, &mut confirm);
+                    format_cells(app, ui, &mut d, &mut confirm, &mut open);
                 }
                 "dataValidation" => data_validation_form(app, ui, &mut d, &mut confirm, &mut open),
                 "advancedFilter" => advanced_filter_form(app, ui, &mut d, &mut confirm, &mut open),
@@ -482,7 +484,7 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
                 _ => form(app, ui, &mut d, &mut confirm, &mut open),
             }
         });
-    window_shown(ctx, &mut d, collapsed.is_some(), shown.map(|r| r.response.rect));
+    window_shown(ctx, &mut d, collapsed.is_some(), shown.as_ref().map(|r| r.response.rect));
     // Hyperlinks inside dialogs (About ▸ Contributors) open through the host's `open_url`, since
     // the native shell has no browser integration of its own.
     if let Some(open_url) = &app.services.open_url {
@@ -501,7 +503,7 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
             open_url(&u);
         }
     }
-    if crate::framework::escape_pressed(ctx) || !win_open {
+    if (!nested_format_popup && crate::framework::escape_pressed(ctx)) || !win_open {
         // In Solver Options, Escape (or closing the window) cancels the options only.
         if in_solver_options(&d) {
             cancel_solver_options(&mut d);
@@ -564,6 +566,9 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
         // `ui.dialog.cancel` gets the error instead and keeps the dialog, so it can act on it.
         app.message = Some((d.title.clone(), crate::clean_error(&e)));
     }
+    if open && !confirm && d.name == "formatCells" && let Some(shown) = &shown {
+        ctx.memory_mut(|m| m.set_modal_layer(shown.response.layer_id));
+    }
     if app.ui_window() != home {
         // A command run from the dialog switched windows: whatever it opened shows in the new
         // window, and this dialog (or the one it returns to) stays in its own.
@@ -625,15 +630,15 @@ pub(super) fn ok_cancel(ui: &mut egui::Ui, confirm: &mut bool, open: &mut bool) 
 
 /// Like [`ok_cancel`], but OK (and Enter) do nothing while `enabled` is false.
 pub(super) fn ok_cancel_enabled(ui: &mut egui::Ui, confirm: &mut bool, open: &mut bool, enabled: bool) {
-    ok_cancel_row(ui, confirm, open, enabled, false);
+    ok_cancel_row(ui, confirm, open, enabled, false, true);
 }
 
 /// Lets the focused Cancel button see Enter before the dialog's default confirmation.
 pub(super) fn ok_cancel_with_button_priority(ui: &mut egui::Ui, confirm: &mut bool, open: &mut bool) {
-    ok_cancel_row(ui, confirm, open, true, true);
+    ok_cancel_row(ui, confirm, open, true, true, true);
 }
 
-fn ok_cancel_row(ui: &mut egui::Ui, confirm: &mut bool, open: &mut bool, enabled: bool, button_priority: bool) {
+pub(super) fn ok_cancel_row(ui: &mut egui::Ui, confirm: &mut bool, open: &mut bool, enabled: bool, button_priority: bool, default_enter: bool) {
     ui.add_space(8.0);
     // A row as tall as the buttons: a right-to-left layout straight in the window takes all the
     // height it is offered, which stretched every form dialog to the screen's height.
@@ -647,7 +652,7 @@ fn ok_cancel_row(ui: &mut egui::Ui, confirm: &mut bool, open: &mut bool, enabled
             let consume_enter = |ui: &mut egui::Ui| enabled && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
             let early_enter = !button_priority && consume_enter(ui);
             let cancel = ui.button(format!(" {} ", lang.tr("Cancel"))).clicked();
-            let enter = early_enter || (button_priority && consume_enter(ui));
+            let enter = early_enter || (default_enter && button_priority && consume_enter(ui));
             if enabled && (ok.clicked() || enter) && !(button_priority && cancel) {
                 *confirm = true;
             }
@@ -693,8 +698,69 @@ fn column_preview(app: &SheetApp, ui: &mut egui::Ui, d: &Dialog) {
     }
 }
 
+fn sheet_destination(source: usize, anchor: usize, copy: bool) -> usize {
+    anchor - usize::from(!copy && anchor > source)
+}
+
+#[test]
+fn moving_before_a_later_sheet_accounts_for_removing_the_original() {
+    let mut sheets = vec!["A", "B", "C", "D"];
+    let original = sheets.remove(1);
+    sheets.insert(sheet_destination(1, 3, false), original);
+    assert_eq!(sheets, ["A", "C", "B", "D"]);
+    sheets.insert(sheet_destination(0, 3, true), "A copy");
+    assert_eq!(sheets, ["A", "C", "B", "A copy", "D"]);
+}
+
 fn form(app: &SheetApp, ui: &mut egui::Ui, d: &mut Dialog, confirm: &mut bool, open: &mut bool) {
-    form_fields(app, ui, d);
+    // Adapted from storytold/gridcraft#1989. Keep the existing modal and command validation.
+    let lang = app.ui.language;
+    if d.name == "moveSheet" && let Some(doc) = app.session.active() {
+        let sheets = &doc.wb.sheets;
+        let source = d.values.get("sheet").and_then(Json::as_u64).map_or(doc.wb.active_sheet(), |n| n as usize);
+        if let Some(sheet) = sheets.get(source) {
+            ui.strong(&sheet.name);
+        }
+        let mut copy = d.values.get("copy").and_then(Json::as_bool).unwrap_or(false);
+        let to = d.values.get("to").and_then(Json::as_u64).unwrap_or_default() as usize;
+        // The engine removes the source before inserting. Keep the same anchor when toggling copy.
+        let mut anchor = to + usize::from(!copy && to >= source);
+        ui.label(lang.tr("Before sheet:"));
+        egui::ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
+            ui.set_min_width(230.0);
+            for (i, sheet) in sheets.iter().enumerate() {
+                if i == source && !copy {
+                    continue;
+                }
+                if ui.selectable_label(anchor == i, sheet.name.as_str()).clicked() {
+                    anchor = i;
+                }
+            }
+            if ui.selectable_label(anchor >= sheets.len(), lang.tr("(move to end)")).clicked() {
+                anchor = sheets.len();
+            }
+        });
+        if ui.checkbox(&mut copy, lang.tr("Create a copy")).changed() {
+            d.set_value("copy", json!(copy));
+        }
+        let target = sheet_destination(source, anchor, copy);
+        if target != to {
+            d.set_value("to", json!(target));
+        }
+    } else if matches!(d.name.as_str(), "insertCells" | "deleteCells")
+        && let Some(Field::Choice { key, options, .. }) = d.fields.first().cloned()
+    {
+        for ((value, label), shortcut) in options.into_iter().zip([Key::Num1, Key::Num2, Key::Num3, Key::Num4]) {
+            let selected = d.values.get(key).and_then(Json::as_str) == Some(value);
+            let radio = ui.radio(selected, lang.tr(label));
+            if radio.clicked() || ui.input_mut(|input| input.consume_key(egui::Modifiers::ALT, shortcut)) {
+                radio.request_focus();
+                d.set_value(key, json!(value));
+            }
+        }
+    } else {
+        form_fields(app, ui, d);
+    }
     if d.fixed_width() && d.break_positions().is_none() {
         ui.colored_label(ui.visuals().error_fg_color, app.ui.language.tr(Dialog::INVALID_BREAKS));
         ok_cancel_enabled(ui, confirm, open, false);

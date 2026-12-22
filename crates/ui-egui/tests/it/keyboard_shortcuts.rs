@@ -42,6 +42,43 @@ fn style(h: &Harness, a1: &str) -> gridcraft_engine::model::Style {
 const CTRL: Modifiers = Modifiers { alt: false, ctrl: true, shift: false, mac_cmd: false, command: true };
 const CTRL_SHIFT: Modifiers = Modifiers { shift: true, ..CTRL };
 
+// Navigation regression from GridCraft PR #4869.
+#[test]
+fn ctrl_one_format_cells_takes_focus_and_switches_tabs_by_keyboard() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::NodeT as _;
+
+    let mut h = harness(book("A1"));
+    key(&mut h, Key::Num1, CTRL);
+    assert!(h.get_by_role_and_label(Role::Tab, "Number").is_focused());
+    key(&mut h, Key::Tab, Modifiers::NONE);
+    assert!(h.get_all_by_label("General").any(|node| node.is_focused()), "Tab reaches the number format categories");
+    key(&mut h, Key::ArrowDown, Modifiers::NONE);
+    assert!(h.get_all_by_label("Number").any(|node| node.is_focused()), "Down reaches the next category");
+    key(&mut h, Key::Tab, Modifiers::SHIFT);
+    key(&mut h, Key::Tab, Modifiers::SHIFT);
+    assert!(h.get_by_role_and_label(Role::Tab, "Number").is_focused());
+    key(&mut h, Key::ArrowRight, Modifiers::NONE);
+    assert!(h.get_by_role_and_label(Role::Tab, "Alignment").is_focused());
+    key(&mut h, Key::ArrowLeft, Modifiers::NONE);
+    assert!(h.get_by_role_and_label(Role::Tab, "Number").is_focused());
+
+    key(&mut h, Key::Tab, CTRL_SHIFT);
+    assert!(h.get_by_role_and_label(Role::Tab, "Protection").is_focused());
+    key(&mut h, Key::Tab, Modifiers::NONE);
+    assert!(h.get_by_role_and_label(Role::CheckBox, "Locked").is_focused());
+    key(&mut h, Key::Tab, Modifiers::SHIFT);
+    assert!(h.get_by_role_and_label(Role::Tab, "Protection").is_focused());
+    key(&mut h, Key::Tab, Modifiers::NONE);
+    key(&mut h, Key::Tab, CTRL);
+    assert!(h.get_by_role_and_label(Role::Tab, "Number").is_focused(), "Ctrl+Tab also works from a field");
+
+    key(&mut h, Key::Escape, Modifiers::NONE);
+    assert!(h.state().dialog.is_none());
+    key(&mut h, Key::ArrowRight, Modifiers::NONE);
+    assert_eq!(active_a1(&h), "B1", "the grid gets its keyboard back");
+}
+
 #[test]
 fn ctrl_shift_symbols_apply_number_formats_and_borders() {
     let mut h = harness(book("A1:B2"));

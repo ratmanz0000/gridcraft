@@ -165,13 +165,28 @@ fn hit(rect: Rect, pos: egui::Pos2) -> Option<usize> {
 }
 
 /// The six adjacent buttons expose the same edits to keyboard users.
-pub(crate) fn sample(ui: &mut Ui, borders: &Borders, theme: &Theme, lang: crate::i18n::Language) -> Option<usize> {
+pub(crate) fn sample(
+    ui: &mut Ui,
+    borders: &Borders,
+    theme: &Theme,
+    lang: crate::i18n::Language,
+    inside: Option<(gridcraft_engine::model::BorderLine, (bool, bool))>,
+) -> Option<usize> {
     let (area, response) = ui.allocate_exact_size(vec2(ui.available_width(), 180.), Sense::click().difference(Sense::focusable_noninteractive()));
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, lang.tr("Border preview")));
     let t = Tokens::get(ui.ctx());
     ui.painter().rect_filled(area, 5., t.grid_bg);
     ui.painter().rect_stroke(area, 5., Stroke::new(1., t.input_border), StrokeKind::Inside);
     let rect = area.shrink2(vec2(30., 28.));
+    if let Some((line, (rows, columns))) = inside {
+        let color = line.color.resolve(theme).map(theme::color32).unwrap_or(t.cell_text);
+        if rows {
+            paint_border(ui.painter(), [rect.left_center(), rect.right_center()], line.style, color);
+        }
+        if columns {
+            paint_border(ui.painter(), [rect.center_top(), rect.center_bottom()], line.style, color);
+        }
+    }
     let pointer = response.hover_pos().and_then(|p| hit(rect, p));
     let lines = [borders.top, borders.bottom, borders.left, borders.right, borders.diag_down, borders.diag_up];
     for (i, (points, line)) in segments(rect).into_iter().zip(lines).enumerate() {

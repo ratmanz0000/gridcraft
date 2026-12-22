@@ -743,7 +743,7 @@ fn format_cells_still_highlights_accounting_after_the_default_currency_changes()
 fn format_cells_preserves_each_selected_cells_hidden_font_effects_through_xlsx() {
     let mut session = blank();
     session.execute("range.setValues", json!({"range": "A1:B1", "values": [[1, 3]]})).unwrap();
-    for (cell, font) in [("A1", json!({"shadow": true, "extend": true})), ("B1", json!({"condense": true}))] {
+    for (cell, font) in [("A1", json!({"shadow": true, "extend": true})), ("B1", json!({"condense": true, "outline": true, "bold": true}))] {
         session.execute("home.formatCells", json!({"range": cell, "style": {"font": font}})).unwrap();
     }
     let original = gridcraft_xlsx::write_xlsx(&session.active().unwrap().wb).unwrap();
@@ -766,6 +766,7 @@ fn format_cells_preserves_each_selected_cells_hidden_font_effects_through_xlsx()
         for (col, expected) in [(0, (true, false, true)), (1, (false, true, false))] {
             let style = book.styles.get(sheet.style_id(CellRef::new(0, col)));
             assert_eq!(style.num_fmt.as_str(), "0.00");
+            assert_eq!((style.font.outline, style.font.bold), (col == 1, col == 1), "a number change must preserve mixed font styles");
             assert_eq!((style.font.shadow, style.font.condense, style.font.extend), expected, "column {col}");
         }
     }

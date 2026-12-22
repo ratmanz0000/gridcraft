@@ -25,6 +25,7 @@ pub mod paper;
 pub mod pivot;
 pub mod pivot_calc;
 pub mod recent;
+mod sheet_groups;
 pub mod record;
 pub mod sample;
 pub mod selection;
@@ -219,6 +220,8 @@ pub struct DocState {
     /// The format `path`'s content was recognised as when its extension doesn't name one (an
     /// XLSX called `budget.dat`): Save writes it back in that format.
     pub content_kind: Option<io::FileKind>,
+    /// Visible grouped sheet indices, including the active one. Empty for normal edits.
+    pub grouped: Vec<usize>,
     /// The file a read-only open came from (`readOnly` on a workbook with a password to modify).
     /// Save never writes over it, so the reservation holds; Save As to another file still works.
     pub read_only_source: Option<String>,
@@ -417,6 +420,7 @@ impl DocState {
             sheet_selections: vec![],
             unlocked_ranges: vec![],
             content_kind: None,
+            grouped: vec![],
             read_only_source: None,
             scripts_trusted,
             trust,
@@ -607,6 +611,9 @@ pub enum UiRequest {
 /// the measure takes (egui's: see `theme::cell_text_width` in the UI crate).
 pub type TextWidth = Arc<dyn Fn(&str, &model::Font, bool) -> f32 + Send + Sync>;
 
+/// Wrapped text height at a given usable width, in sheet pixels at 100% zoom.
+pub type WrappedHeight = Arc<dyn Fn(&str, &model::Font, f32) -> Option<f32> + Send + Sync>;
+
 #[derive(Default)]
 pub struct Session {
     inbox_bytes: Option<Arc<Vec<u8>>>,
@@ -697,6 +704,8 @@ pub struct Session {
     /// Measures cell text for AutoFit Column Width. Without it (CLI, MCP) AutoFit uses
     /// [`cmd::format::approx_text_width`].
     pub text_width: Option<TextWidth>,
+    /// Optional renderer metrics for explicit row AutoFit.
+    pub wrapped_height: Option<WrappedHeight>,
 }
 
 /// The region a tag names (`pt-BR`, case and `_` insensitive); an error listing the valid tags
@@ -1107,7 +1116,15 @@ impl Session {
         } else {
             None
         };
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, &params)));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if self.depth == 1 && spec.undoable && self.active().is_some_and(|d| d.grouped.len() > 1)
+                && sheet_groups::repeatable(id, &params)
+            {
+                self.run_sheet_group(spec, &params)
+            } else {
+                (spec.run)(self, &params)
+            }
+        }));
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(uid) = deferred && let Some(d) = self.docs.iter_mut().find(|d| d.uid == uid) {
             d.defer_structure = false;
@@ -1186,6 +1203,14 @@ impl Session {
                 return Err(EngineError::Internal(id.to_string(), msg));
             }
         };
+        if !query && let Some((uid, old, _)) = &before
+            && let Some(d) = self.active_mut()
+            && d.uid == *uid && !d.grouped.is_empty()
+            && (!d.grouped.contains(&d.wb.active_sheet()) || old.sheets.len() != d.wb.sheets.len()
+                || old.sheets.iter().zip(&d.wb.sheets).any(|(a,b)| a.name != b.name || a.visibility != b.visibility))
+        {
+            d.grouped.clear();
+        }
         self.record_and_journal(id, &params, &result, (journals, records_script), (place, requests_before), before.as_ref());
         // Recently Used follows every journaled command that succeeded, at any depth: the steps a
         // script or another command runs enter formulas as well.

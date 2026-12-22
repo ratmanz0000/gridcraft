@@ -40,6 +40,7 @@ mod floating_pictures;
 pub mod fonts;
 pub mod form_controls;
 pub mod formula_bar;
+mod format_locale;
 mod formula_locale;
 pub mod frame;
 pub mod framework;
@@ -159,6 +160,9 @@ pub struct UiState {
     /// Empty selects the default UI typeface. This is never stored in a workbook.
     #[serde(default)]
     pub interface_font: String,
+    /// User shortcuts in the symbol picker. Recent insertions stay in session memory.
+    #[serde(default)]
+    pub favorite_symbols: String,
 }
 
 pub const INTERFACE_SCALE_MIN: u16 = 75;
@@ -196,6 +200,7 @@ impl Default for UiState {
             language: i18n::Language::En,
             interface_scale: 100,
             interface_font: String::new(),
+            favorite_symbols: String::new(),
         }
     }
 }

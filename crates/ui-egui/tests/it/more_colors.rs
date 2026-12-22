@@ -44,6 +44,21 @@ fn type_hex(h: &mut Harness, hex: &str) {
 }
 
 #[test]
+fn changing_spectrum_keeps_the_draft_until_confirmation() {
+    let mut h = harness();
+    open_fill_palette(&mut h);
+    h.get_by_label("More Colors…").click();
+    h.run_steps(3);
+    type_hex(&mut h, "#1976D2");
+    h.get_by_label("Standard").click();
+    h.run_steps(3);
+    assert!(h.state().session.journal.iter().all(|(id, _)| id != "home.fillColor"));
+    h.get_by_label("  OK  ").click();
+    h.run_steps(4);
+    assert_eq!(h.state().grid.last_fill, "#1976D2");
+}
+
+#[test]
 fn more_colors_applies_the_typed_colour_and_remembers_it() {
     let mut h = harness();
     open_fill_palette(&mut h);

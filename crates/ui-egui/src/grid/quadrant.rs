@@ -265,6 +265,9 @@ fn paint_backgrounds(q: &mut QuadrantPaint<'_>, cells: &[CellRef], merges: &[Ran
         let (lk, cfl) = look(wb, si, sh, anchor, cf);
         if let Some(f) = lk.fill {
             p.rect_filled(rect.expand(0.0), 0.0, f);
+            if cfl.as_ref().is_none_or(|c| c.scale_fill.is_none()) {
+                super::pattern::paint(p, rect, &lk.style.fill, &wb.theme);
+            }
         } else if merge.is_some() {
             p.rect_filled(rect.shrink(0.5), 0.0, Color32::WHITE);
         }

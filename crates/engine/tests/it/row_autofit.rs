@@ -2,6 +2,24 @@
 
 use serde_json::json;
 
+#[test]
+fn explicit_autofit_uses_renderer_for_wrapped_cells_and_keeps_undo() {
+    let mut s = gridcraft_engine::Session::new();
+    s.new_workbook();
+    s.execute("cell.set", json!({"cell":"A1","input":"Длинный текст"})).unwrap();
+    s.execute("home.wrapText", json!({"range":"A1"})).unwrap();
+    s.execute("home.rowHeight", json!({"rows":"1:1","height":190})).unwrap();
+    s.wrapped_height = Some(std::sync::Arc::new(|text, _, width| {
+        assert_eq!(text, "Длинный текст");
+        assert!(width > 0.0);
+        Some(121.0)
+    }));
+    s.execute("home.autofitRowHeight", json!({"rows":"1:1"})).unwrap();
+    assert!((121.0..140.0).contains(&sheet_mut(&mut s).row_height(0)));
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(sheet_mut(&mut s).row_height(0), 190.0);
+}
+
 fn sheet_mut(s: &mut gridcraft_engine::Session) -> &mut gridcraft_engine::model::Sheet {
     std::sync::Arc::make_mut(&mut s.active_mut().unwrap().wb).sheet_mut(0).unwrap()
 }
@@ -86,4 +104,36 @@ fn many_merges_fit_rows_the_same_and_skip_merged_cells() {
     assert_eq!(sh.row_height(2), default, "a merged cell does not grow its row");
     assert_eq!(sh.row_height(3), default, "nor any row of the merge");
     assert!(sh.row_height(4) > 30.0 && sh.row_height(1_000) > 30.0, "rows beside other merges grow");
+}
+
+#[test]
+fn vertical_alignment_does_not_change_row_height() {
+    let mut s = gridcraft_engine::Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A5", "values": [["hello"]]})).unwrap();
+    {
+        // A row with a non-custom height (e.g. an imported XLSX row without `customHeight="1"`).
+        let sh = sheet_mut(&mut s);
+        let e = sh.rows.entry(4).or_default();
+        e.size = Some(60.0);
+        e.custom = false;
+    }
+
+    for cmd in ["home.alignTop", "home.alignMiddle", "home.alignBottom"] {
+        s.execute(cmd, json!({"range": "A5"})).unwrap();
+        assert_eq!(s.doc().unwrap().wb.active().unwrap().row_height(4), 60.0, "{cmd} on a cell must not change row height");
+    }
+
+    s.execute("home.formatCells", json!({"range": "A5", "style": {"align": {"v": "Center"}}})).unwrap();
+    assert_eq!(s.doc().unwrap().wb.active().unwrap().row_height(4), 60.0, "Format Cells vertical alignment must not change row height");
+
+    s.execute("home.alignTop", json!({"range": "5:5"})).unwrap();
+    assert_eq!(s.doc().unwrap().wb.active().unwrap().row_height(4), 60.0, "whole-row vertical alignment must not change row height");
+
+    s.execute("home.alignMiddle", json!({"range": "A:A"})).unwrap();
+    assert_eq!(s.doc().unwrap().wb.active().unwrap().row_height(4), 60.0, "whole-column vertical alignment must not change row height");
+
+    // Formatting that genuinely affects line height still re-fits the row.
+    s.execute("home.fontSize", json!({"range": "A5", "size": 20})).unwrap();
+    assert_ne!(s.doc().unwrap().wb.active().unwrap().row_height(4), 60.0, "font size change still re-fits a non-custom row");
 }

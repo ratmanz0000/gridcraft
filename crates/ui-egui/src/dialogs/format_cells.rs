@@ -1,4 +1,7 @@
-use super::show::ok_cancel_with_button_priority;
+mod navigation;
+mod number_editor;
+pub(super) use number_editor::NumberEditor;
+mod options;
 use super::{Dialog, SheetApp, json, theme};
 use crate::i18n::Language;
 use crate::icons::{Icon, button_icon};
@@ -6,27 +9,22 @@ use egui::{Button, Stroke, Ui, vec2};
 use gridcraft_engine::model::{Alignment, BorderLine, BorderStyle, Borders, Color, HAlign, ReadingOrder, Theme, VAlign};
 
 /// Draws the six-tab Format Cells editor (number, alignment, font, border, fill, protection); the Number tab shows a sample preview, and the style draft updates.
-pub(super) fn format_cells(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, confirm: &mut bool) {
+pub(super) fn format_cells(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, confirm: &mut bool, open: &mut bool) {
     // `d.tab` stays the English name (it is what `open_dialog` and tests pass); only the drawn
     // labels are translated. The Fill tab is keyed by context: the Alignment tab's "Fill" is a
     // different word in some languages.
     let lang = app.ui.language;
-    ui.horizontal_wrapped(|ui| {
-        for (tab, key) in [
-            ("Number", "Number"),
-            ("Alignment", "Alignment"),
-            ("Font", "Font"),
-            ("Border", "Border"),
-            ("Fill", "Format Cells|Fill"),
-            ("Protection", "Protection"),
-        ] {
-            if ui.selectable_label(d.tab == tab, lang.tr(key)).clicked() {
-                d.tab = tab.to_string();
-            }
-        }
-    });
+    let popup = egui::Popup::is_any_open(ui.ctx());
+    let text_focus = ui.ctx().text_edit_focused();
+    let tab_focus = navigation::tabs(ui, d, lang);
     ui.separator();
     let mut st: gridcraft_engine::model::Style = d.values.get("style").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    // Snapshot the canonical wire representation once, before any tab can edit it.
+    if !d.values.contains_key("initialStyle")
+        && let Ok(initial) = gridcraft_engine::cmd::format::format_cells_style_json(&st)
+    {
+        d.values.insert("initialStyle".into(), initial);
+    }
     let sample = app.session.active().and_then(|doc| doc.wb.active().map(|s| s.value(doc.selection.active))).unwrap_or_default();
     let height = (ui.ctx().content_rect().height() - 180.).clamp(120., 440.);
     egui::ScrollArea::both().id_salt(("format_body", d.tab.clone())).max_height(height).auto_shrink([false, false]).show(ui, |ui| {
@@ -70,6 +68,7 @@ pub(super) fn format_cells(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog
                         // Any accounting-style code counts as Accounting, as in the ribbon's Number Format
                         // box, so a cell formatted before the default currency changed stays highlighted.
                         let selected = code == c
+                            || options::simple_number(&code).is_some_and(|(kind, _, _)| kind == name)
                             || (name == "Accounting"
                                 && gridcraft_engine::display::number_format(&code).kind() == gridcraft_engine::numfmt::FormatKind::Accounting);
                         if cols[0].selectable_label(selected, lang.tr(name)).clicked() {
@@ -77,35 +76,38 @@ pub(super) fn format_cells(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog
                             number_format_edited = true;
                         }
                     }
+                    number_format_edited |= options::precision(&mut cols[1], lang, &mut code);
                     cols[1].label(egui::RichText::new(lang.tr("Sample")).strong());
                     let preview = app.session.active().map(|doc| gridcraft_engine::display::format(&sample, &code, &doc.wb).text).unwrap_or_default();
                     cols[1].label(egui::RichText::new(preview).font(theme::ui_font(15.0)));
                     cols[1].add_space(8.0);
                     let label = cols[1].label(lang.tr("Type (custom format code):"));
-                    number_format_edited |= cols[1].text_edit_singleline(&mut code).labelled_by(label.id).changed();
-                    for c in [
-                        "0",
-                        "0.00",
-                        "#,##0",
-                        "#,##0.00",
-                        "#,##0;[Red]-#,##0",
-                        "0%",
-                        "0.00%",
-                        "0.00E+00",
-                        "# ?/?",
-                        short_date,
-                        "d-mmm-yy",
-                        "mmmm d, yyyy",
-                        "h:mm AM/PM",
-                        "h:mm:ss",
-                        "[h]:mm:ss",
-                        "@",
-                    ] {
-                        if cols[1].small_button(c).clicked() {
-                            code = c.to_string();
-                            number_format_edited = true;
+                    number_format_edited |= d.number_editor.edit(&mut cols[1], lang, label.id, &mut code);
+                    egui::ScrollArea::vertical().id_salt("format-presets").max_height(205.).show(&mut cols[1], |ui| {
+                        for c in [
+                            "0",
+                            "0.00",
+                            "#,##0",
+                            "#,##0.00",
+                            "#,##0;[Red]-#,##0",
+                            "0%",
+                            "0.00%",
+                            "0.00E+00",
+                            "# ?/?",
+                            short_date,
+                            "d-mmm-yy",
+                            "mmmm d, yyyy",
+                            "h:mm AM/PM",
+                            "h:mm:ss",
+                            "[h]:mm:ss",
+                            "@",
+                        ] {
+                            if ui.selectable_label(code == c, lang.format_locale().display(c)).clicked() {
+                                code = c.to_string();
+                                number_format_edited = true;
+                            }
                         }
-                    }
+                    });
                 });
                 if number_format_edited {
                     st.num_fmt = gridcraft_engine::model::NumFmt::new(&code);
@@ -115,6 +117,21 @@ pub(super) fn format_cells(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog
                 let text =
                     app.session.active().map(|doc| gridcraft_engine::display::format(&sample, st.num_fmt.as_str(), &doc.wb).text).unwrap_or_default();
                 alignment(ui, lang, &mut st.align, &text, &sample);
+                if let Some(doc) = app.session.active()
+                    && let Some(sheet) = doc.wb.active()
+                {
+                    let range = doc.selection.current();
+                    let current = sheet.merge_at(range.start).is_some_and(|m| m == range || range.is_single());
+                    let mut merge = d.values.get("merge").and_then(serde_json::Value::as_bool).unwrap_or(current);
+                    let enabled = doc.selection.ranges.len() == 1 && (current || !range.is_single()) && sheet.protection.is_none();
+                    if ui.add_enabled(enabled, egui::Checkbox::new(&mut merge, lang.tr("Merge cells"))).changed() {
+                        if merge == current {
+                            d.values.remove("merge");
+                        } else {
+                            d.values.insert("merge".into(), json!(merge));
+                        }
+                    }
+                }
             }
             "Font" => {
                 use gridcraft_engine::model::{Underline, VertAlign};
@@ -132,7 +149,7 @@ pub(super) fn format_cells(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog
                         .response
                         .accessible_name(lang.tr("Font"));
                     ui.label(lang.tr("Size"));
-                    ui.add(egui::DragValue::new(&mut st.font.size).range(6.0..=72.0).speed(0.5)).accessible_name(lang.tr("Size"));
+                    ui.add(egui::DragValue::new(&mut st.font.size).range(1.0..=409.0).speed(0.5)).accessible_name(lang.tr("Size"));
                     for (field, icon, name) in [
                         (&mut st.font.bold, Icon::Bold, "Bold"),
                         (&mut st.font.italic, Icon::Italic, "Italic"),
@@ -198,10 +215,12 @@ pub(super) fn format_cells(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog
                     }
                 });
                 ui.separator();
+                let theme = app.session.active().map(|doc| doc.wb.theme.clone()).unwrap_or_default();
+                options::font_sample(ui, lang, &st, &theme);
                 ui.strong(lang.tr("Color:"));
 
-                let colors = app.session.active().map(|doc| doc.wb.theme.colors).unwrap_or_default();
-                if let Some(c) = crate::widgets::color_palette(ui, &colors, lang.tr("Automatic")) {
+                let current = st.font.color.resolve(&theme).map(theme::color32);
+                if let Some(c) = crate::widgets::palette_for(ui, &theme.colors, lang.tr("Automatic"), current) {
                     st.font.color = if c == "none" {
                         gridcraft_engine::model::Color::Auto
                     } else {
@@ -217,22 +236,30 @@ pub(super) fn format_cells(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                     .unwrap_or(BorderLine { style: BorderStyle::Thin, color: Color::Auto });
                 let mut paint_color = d.values.get("borderPaintColor").and_then(|v| v.as_bool()).unwrap_or(false);
-                borders(ui, lang, &mut st.borders, &mut brush, &mut paint_color, &theme);
+                let mut preset = d.values.get("borderPreset").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+                let shape = app.session.active().map_or((false, false), |doc| {
+                    let selection = doc.selection.current();
+                    (selection.height() > 1, selection.width() > 1)
+                });
+                borders(ui, lang, &mut st.borders, &mut brush, &mut paint_color, &theme, (&mut preset, shape));
+                if preset.is_empty() {
+                    d.values.remove("borderPreset");
+                    d.values.remove("borderLine");
+                } else {
+                    d.values.insert("borderPreset".into(), json!(preset));
+                    d.values.insert("borderLine".into(), json!(brush));
+                }
                 d.values.insert("borderPaintColor".into(), json!(paint_color));
                 d.values.insert("borderBrush".into(), json!(brush));
             }
             "Fill" => {
-                let colors = app.session.active().map(|doc| doc.wb.theme.colors).unwrap_or_default();
-                ui.label(lang.tr("Background Color:"));
-                if let Some(c) = crate::widgets::color_palette(ui, &colors, lang.tr("No Color")) {
-                    st.fill = if c == "none" {
-                        Default::default()
-                    } else {
-                        gridcraft_engine::model::Fill::solid(gridcraft_engine::model::Color::from_hex(&c).unwrap_or_default())
-                    };
-                }
+                let theme = app.session.active().map(|doc| doc.wb.theme.clone()).unwrap_or_default();
+                options::fill(ui, lang, &mut st.fill, &theme);
             }
             "Protection" => {
+                let protected = app.session.active().and_then(|d| d.wb.active()).is_some_and(|s| s.is_protected());
+                ui.strong(lang.tr(if protected { "Sheet protected" } else { "Sheet unprotected" }));
+                ui.separator();
                 ui.checkbox(&mut st.protection.locked, lang.tr("Locked"));
                 ui.checkbox(&mut st.protection.hidden, lang.tr("Hidden"));
                 ui.label(
@@ -249,25 +276,61 @@ pub(super) fn format_cells(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog
     if let Ok(v) = gridcraft_engine::cmd::format::format_cells_style_json(&st) {
         d.values.insert("style".into(), v);
     }
-    let mut open = true;
-    ok_cancel_with_button_priority(ui, confirm, &mut open);
-    if *confirm && let Some(style) = d.values.get("style").cloned() {
-        app.run_or_alert("home.formatCells", json!({"style": dialog_style_patch(style)}));
+    super::show::ok_cancel_row(ui, confirm, open, true, true, !popup && (tab_focus || text_focus));
+    if *open && !*confirm && !popup && !egui::Popup::is_any_open(ui.ctx()) && ui.is_visible() {
+        navigation::tab_through_controls(ui);
     }
-    if !open {
-        app.dialog = None;
-        *confirm = true; // closes
+    if *open
+        && *confirm
+        && let (Some(initial), Some(style)) = (d.values.get("initialStyle"), d.values.get("style"))
+    {
+        let mut patch = dialog_style_patch(initial, style);
+        let mut params = json!({});
+        if let Some(preset) = d.values.get("borderPreset") {
+            params["borderPreset"] = preset.clone();
+            if let Some(line) = d.values.get("borderLine") {
+                params["borderLine"] = line.clone();
+            }
+            if let Some(serde_json::Value::Object(style)) = patch.as_mut() {
+                style.remove("borders");
+            }
+        }
+        if let Some(merge) = d.values.get("merge") {
+            params["merge"] = merge.clone();
+        }
+        if patch.is_some() || params != json!({}) {
+            params["style"] = patch.unwrap_or_else(|| json!({}));
+            if let Err(error) = app.run("home.formatCells", params) {
+                *confirm = false;
+                app.message = Some((d.title.clone(), crate::clean_error(&error)));
+            }
+        }
     }
 }
 
-fn dialog_style_patch(mut style: serde_json::Value) -> serde_json::Value {
-    // These effects have no controls in this dialog. Keep each selected cell's values.
-    if let Some(font) = style.get_mut("font").and_then(serde_json::Value::as_object_mut) {
-        for effect in ["shadow", "condense", "extend"] {
-            font.remove(effect);
+/// Unedited leaves belong to each destination cell, including the other borders and font effects.
+fn dialog_style_patch(initial: &serde_json::Value, style: &serde_json::Value) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    if initial == style {
+        return None;
+    }
+    let (Some(before), Some(after)) = (initial.as_object(), style.as_object()) else {
+        return Some(style.clone());
+    };
+    let mut patch = serde_json::Map::new();
+    for (key, value) in after {
+        if let Some(change) = dialog_style_patch(before.get(key).unwrap_or(&Value::Null), value) {
+            patch.insert(key.clone(), change);
         }
     }
-    style
+    // Choosing General can remove an imported built-in ID even when the code stays General.
+    // A code-only patch instructs the engine to discard that ID.
+    if before.get("xlsx_builtin_num_fmt") != after.get("xlsx_builtin_num_fmt")
+        && let Some(code) = after.get("num_fmt")
+    {
+        patch.insert("num_fmt".into(), code.clone());
+    }
+    (!patch.is_empty()).then_some(Value::Object(patch))
 }
 fn choice(ui: &mut Ui, atom: egui::Atom<'static>, label: &str, selected: bool) -> bool {
     let r = ui.add(Button::new(atom).selected(selected).min_size(vec2(40., 36.))).on_hover_text(label);
@@ -394,11 +457,16 @@ fn alignment_controls(ui: &mut Ui, lang: Language, a: &mut Alignment) {
         }
     });
     ui.add_enabled_ui(a.rotation != 255, |ui| {
-        let mut angle = if a.rotation == 255 { 0 } else { a.rotation };
-        ui.label(lang.tr("Orientation (degrees)"));
-        if ui.add(egui::Slider::new(&mut angle, -90..=90).suffix("°")).accessible_name(lang.tr("Orientation (degrees)")).changed() {
-            a.rotation = angle;
-        }
+        ui.horizontal_wrapped(|ui| {
+            options::dial(ui, lang, &mut a.rotation);
+            let mut angle = if a.rotation == 255 { 0 } else { a.rotation };
+            ui.vertical(|ui| {
+                ui.label(lang.tr("Orientation (degrees)"));
+                if ui.add(egui::Slider::new(&mut angle, -90..=90).suffix("°")).accessible_name(lang.tr("Orientation (degrees)")).changed() {
+                    a.rotation = angle;
+                }
+            });
+        });
     });
     ui.horizontal_wrapped(|ui| {
         for (field, name, icon) in [(&mut a.wrap, "Wrap text", Icon::Wrap), (&mut a.shrink, "Shrink to fit", Icon::Collapse)] {
@@ -461,18 +529,27 @@ fn alignment_sample(ui: &mut Ui, lang: Language, a: &Alignment, text: &str, valu
     }
 }
 
-fn borders(ui: &mut Ui, lang: Language, b: &mut Borders, brush: &mut BorderLine, paint_color: &mut bool, theme: &Theme) {
+fn borders(
+    ui: &mut Ui,
+    lang: Language,
+    b: &mut Borders,
+    brush: &mut BorderLine,
+    paint_color: &mut bool,
+    theme: &Theme,
+    (preset, shape): (&mut String, (bool, bool)),
+) {
     let t = theme::Tokens::get(ui.ctx());
     ui.horizontal_wrapped(|ui| {
-        if ui.add(Button::new((button_icon(Icon::BorderNone, 19.), lang.tr("None"))).min_size(vec2(95., 32.))).clicked() {
-            *b = Borders::default();
-        }
-        if ui.add(Button::new((button_icon(Icon::BorderOutside, 19.), lang.tr("Outline"))).min_size(vec2(95., 32.))).clicked() {
-            for line in [&mut b.left, &mut b.right, &mut b.top, &mut b.bottom] {
-                line.style = brush.style;
-                if *paint_color {
-                    line.color = brush.color;
-                }
+        for (key, label) in [("none", "None"), ("outside", "Outline"), ("inside", "Inside Borders"), ("all", "All Borders")] {
+            if !shape.0 && !shape.1 && matches!(key, "inside" | "all") {
+                continue;
+            }
+            let icon = egui::Atom::paint(vec2(19., 19.), move |ui, args| {
+                crate::border_preview::paint_preset_icon(ui.painter(), args.rect, key, args.fallback_text_color);
+            });
+            let selected = preset.as_str() == key;
+            if ui.add(Button::selectable(selected, (icon, lang.tr(label))).min_size(vec2(85., 32.))).clicked() {
+                *preset = if selected { String::new() } else { key.to_owned() };
             }
         }
         let swatch = brush.color.resolve(theme).map(theme::color32).unwrap_or(t.cell_text);
@@ -482,7 +559,7 @@ fn borders(ui: &mut Ui, lang: Language, b: &mut Borders, brush: &mut BorderLine,
         });
         let picker = ui.add(Button::new((lang.tr("Color:"), chip, button_icon(Icon::Chevron, 12.))).min_size(vec2(0., 32.)));
         egui::Popup::menu(&picker).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            if let Some(c) = crate::widgets::color_palette(ui, &theme.colors, lang.tr("Automatic")) {
+            if let Some(c) = crate::widgets::palette_for(ui, &theme.colors, lang.tr("Automatic"), Some(swatch)) {
                 *paint_color = true;
                 brush.color = Color::from_hex(&c).unwrap_or(Color::Auto);
                 ui.close();
@@ -503,11 +580,22 @@ fn borders(ui: &mut Ui, lang: Language, b: &mut Borders, brush: &mut BorderLine,
                 (BorderStyle::Dashed, "dashed"),
                 (BorderStyle::Dotted, "dotted"),
                 (BorderStyle::Double, "double"),
+                (BorderStyle::Hair, "Hairline"),
+                (BorderStyle::MediumDashed, "Medium dashed"),
+                (BorderStyle::DashDot, "Dash dot"),
+                (BorderStyle::MediumDashDot, "Medium dash dot"),
+                (BorderStyle::DashDotDot, "Dash dot dot"),
+                (BorderStyle::MediumDashDotDot, "Medium dash dot dot"),
+                (BorderStyle::SlantDashDot, "Slanted dash dot"),
             ] {
                 let line = egui::Atom::paint(vec2(48., 16.), move |ui, args| {
                     crate::grid::paint_border(ui.painter(), [args.rect.left_center(), args.rect.right_center()], style, args.fallback_text_color);
                 });
-                if ui.add(Button::selectable(brush.style == style, (line, lang.tr(label))).min_size(vec2(left, 32.))).clicked() {
+                if ui
+                    .add(Button::selectable(brush.style == style, (line, lang.tr(label))).min_size(vec2(left, 23.)).truncate())
+                    .on_hover_text(lang.tr(label))
+                    .clicked()
+                {
                     brush.style = style;
                 }
             }
@@ -516,15 +604,26 @@ fn borders(ui: &mut Ui, lang: Language, b: &mut Borders, brush: &mut BorderLine,
         ui.vertical(|ui| {
             ui.set_width((w - left - gap).max(232.));
             ui.strong(lang.tr("Preview"));
-            let mut target = crate::border_preview::sample(ui, b, theme, lang);
+            // A range preset is a separate draft, never a four-sided patch on every cell.
+            let mut preview = *b;
+            if preset.as_str() == "none" {
+                preview = Borders::default();
+            } else if matches!(preset.as_str(), "outside" | "all") {
+                preview.left = *brush;
+                preview.right = *brush;
+                preview.top = *brush;
+                preview.bottom = *brush;
+            }
+            let inside = matches!(preset.as_str(), "inside" | "all").then_some((*brush, shape));
+            let mut target = crate::border_preview::sample(ui, &preview, theme, lang, inside);
             ui.horizontal_wrapped(|ui| {
                 for (i, (name, line)) in [
-                    ("Top", b.top),
-                    ("Bottom", b.bottom),
-                    ("Left", b.left),
-                    ("Right", b.right),
-                    ("Diagonal ↘", b.diag_down),
-                    ("Diagonal ↗", b.diag_up),
+                    ("Top", preview.top),
+                    ("Bottom", preview.bottom),
+                    ("Left", preview.left),
+                    ("Right", preview.right),
+                    ("Diagonal ↘", preview.diag_down),
+                    ("Diagonal ↗", preview.diag_up),
                 ]
                 .into_iter()
                 .enumerate()
@@ -541,6 +640,7 @@ fn borders(ui: &mut Ui, lang: Language, b: &mut Borders, brush: &mut BorderLine,
                 }
             });
             if let Some(i) = target {
+                preset.clear();
                 let slot = match i {
                     0 => &mut b.top,
                     1 => &mut b.bottom,

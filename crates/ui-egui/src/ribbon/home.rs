@@ -4,7 +4,7 @@ use super::controls::{
 };
 use super::galleries::{cell_style_gallery, table_gallery};
 use super::{
-    HAlign, Icon, Key, Modifiers, Rect, SheetApp, Style, Tokens, Ui, VAlign, big_button, big_split_button, color_palette, icon_button, json,
+    HAlign, Icon, Key, Modifiers, Rect, SheetApp, Style, Tokens, Ui, VAlign, big_button, big_split_button, palette_for, icon_button, json,
     keytip_table, small_button, small_split_button, split_button, theme, toggle_button, vec2,
 };
 
@@ -250,7 +250,7 @@ pub(super) fn home(app: &mut SheetApp, ui: &mut Ui, width: f32, density: u8) {
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .open_memory(popup_command(forced, fa.clicked()))
                 .show(|ui| {
-                    if let Some(c) = color_palette(ui, &theme_colors(app), "No Fill") {
+                    if let Some(c) = palette_for(ui, &theme_colors(app), "No Fill", app.session.active().and_then(|d| st.fill.fg.resolve(&d.wb.theme)).map(theme::color32)) {
                         if c != "none" {
                             app.grid.last_fill = c.clone();
                         }
@@ -270,7 +270,7 @@ pub(super) fn home(app: &mut SheetApp, ui: &mut Ui, width: f32, density: u8) {
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .open_memory(popup_command(forced, ca.clicked()))
                 .show(|ui| {
-                    if let Some(c) = color_palette(ui, &theme_colors(app), "Automatic") {
+                    if let Some(c) = palette_for(ui, &theme_colors(app), "Automatic", app.session.active().and_then(|d| st.font.color.resolve(&d.wb.theme)).map(theme::color32)) {
                         if c != "none" {
                             app.grid.last_font_color = c.clone();
                         }

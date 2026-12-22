@@ -1,4 +1,10 @@
-# GridCraft Extreme 0.20.0-extreme.2
+# GridCraft Extreme 0.20.0-extreme.3
+
+## Extreme 3
+
+This preview integrates grouped sheet edits, row sizing with the rendering font, an expanded colour picker and tab menus. Thanks to DrM7md for [#1927](https://github.com/storytold/gridcraft/pull/1927), [#1928](https://github.com/storytold/gridcraft/pull/1928), [#1988](https://github.com/storytold/gridcraft/pull/1988), [#1989](https://github.com/storytold/gridcraft/pull/1989) and the [Format Cells layout](https://github.com/storytold/gridcraft/pull/1991). The existing drag behaviour matches [#1993](https://github.com/storytold/gridcraft/pull/1993).
+
+## Background
 
 This independent fork is based on [GridCraft 894b418b](https://github.com/storytold/gridcraft/commit/894b418bf24f4366c83e35a964567c876cfe6df1). The links below credit the upstream proposals and their authors. The implementation combines local work with adaptations and does not track those branches verbatim.
 
